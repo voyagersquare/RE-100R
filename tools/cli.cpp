@@ -219,7 +219,7 @@ static int quantizeTest()
 
     const auto a = analyseAudio (b, sr);
     std::cout << "detected " << a.bpm << " BPM, " << a.transients.size() << " transients\n";
-    const auto markers = quantizeToGrid (a.transients, bpm, 0.0, b.getNumSamples() / sr, 1, 1.0);
+    const auto markers = re100r::autoWarp (a, bpm, 0.0, b.getNumSamples() / sr, 1, 1.0);
 
     RenderSettings rs;
     rs.engine = EngineType::rubberBandR3;
@@ -243,6 +243,224 @@ static int quantizeTest()
               << " ms avg, after " << juce::String (1000.0 * sumAfter / std::max (1, matched), 1) << " ms avg (max "
               << juce::String (1000.0 * maxErr, 1) << " ms), matched " << matched << "/31\n";
     return (matched == 31 && maxErr < 0.012 && markers.size() >= 28) ? 0 : 1;
+}
+
+/** Like the app: analyse -> Auto-Warp at the detected tempo and downbeat -> render -> measure how far the hits of
+    the result are from the grid. Returns the share of grid beats that have a hit within 12 ms. */
+static double warpCheck (const juce::AudioBuffer<float>& in, double sr, int subdivisions, bool verbose,
+                         const juce::File& outFile = {})
+{
+    const auto a = analyseAudio (in, sr);
+    const double len = in.getNumSamples() / sr;
+    if (a.bpm <= 0.0) { std::cout << "  no tempo detected\n"; return 0.0; }
+    auto markers = re100r::autoWarp (a, a.bpm, a.firstBeat, len, subdivisions, 1.0);
+    if (std::getenv ("NOWARP") != nullptr) markers.clear();
+    if (std::getenv ("DUMPMARKERS") != nullptr)
+        for (const auto& m : markers) std::cout << "M " << m.src << " " << m.warped << "\n";
+
+    RenderSettings rs;
+    rs.engine = EngineType::rubberBandR3;
+    rs.markers = markers;
+    juce::AudioBuffer<float> out;
+    renderOffline (in, sr, rs, out);
+    if (outFile != juce::File())
+    {
+        juce::String err;
+        writeAudioFile (outFile, out, sr, ExportFormat::wav24, err);
+    }
+
+    // every strong hit must sit on a 1/16 line of the grid; measured before (input) and after (output)
+    const double sixteenth = 60.0 / a.bpm / 4.0;
+    int hits = 0, onGrid = 0;
+    double sumErr = 0.0;
+    auto measure = [&] (const AnalysisResult& r, bool report, int& h, int& on, double& sum)
+    {
+        h = on = 0;
+        sum = 0.0;
+        for (const auto& t : r.transients)
+        {
+            if (t.strength < 0.3f || t.time < 0.05) continue;
+            ++h;
+            const double g = a.firstBeat + std::round ((t.time - a.firstBeat) / sixteenth) * sixteenth;
+            const double err = std::abs (t.time - g);
+            sum += std::min (err, sixteenth * 0.5);
+            if (err < 0.012) ++on;
+            else if (report && verbose) std::cout << "    hit at " << t.time << " s is " << (t.time - g) * 1000.0 << " ms off the grid\n";
+        }
+    };
+    int h0, on0;
+    double sum0;
+    measure (a, false, h0, on0, sum0);
+    measure (analyseAudio (out, sr), true, hits, onGrid, sumErr);
+    std::cout << "  " << a.bpm << " BPM, downbeat " << juce::String (a.firstBeat, 3) << " s, " << markers.size()
+              << " markers.  before: " << on0 << "/" << h0 << " on grid, mean dev " << juce::String (1000.0 * sum0 / std::max (1, h0), 1)
+              << " ms   after: " << onGrid << "/" << hits << ", mean dev " << juce::String (1000.0 * sumErr / std::max (1, hits), 1) << " ms\n";
+    return hits > 0 ? (double) onGrid / hits : 0.0;
+}
+
+
+//============================================================================== drum synth for the tempo tests
+namespace drums
+{
+    struct Synth
+    {
+        double sr;
+        juce::Random rng { 1234 };
+        float noise() { return rng.nextFloat() * 2.0f - 1.0f; }
+
+        void add (juce::AudioBuffer<float>& b, double t, int len, const std::function<float (int, double)>& f, float g = 1.0f)
+        {
+            const int s0 = (int) std::round (t * sr);
+            for (int i = 0; i < len; ++i)
+            {
+                const int idx = s0 + i;
+                if (idx >= 0 && idx < b.getNumSamples()) b.addSample (0, idx, g * f (i, i / sr));
+            }
+        }
+        void kick (juce::AudioBuffer<float>& b, double t, float g = 1.0f)
+        {
+            double ph = 0.0;
+            add (b, t, (int) (0.35 * sr), [this, &ph] (int, double x)
+            {
+                ph += juce::MathConstants<double>::twoPi * (45.0 + 90.0 * std::exp (-x * 30.0)) / sr;
+                return (float) (std::sin (ph) * std::exp (-x * 9.0) * 0.9 + 0.3 * noise() * std::exp (-x * 300.0));
+            }, g);
+        }
+        void snare (juce::AudioBuffer<float>& b, double t, float g = 1.0f)
+        {
+            float lp1 = 0.0f, lp2 = 0.0f, prev = 0.0f;
+            add (b, t, (int) (0.25 * sr), [this, &lp1, &lp2, &prev] (int, double x)
+            {
+                const float n = noise();
+                lp1 += 0.25f * (n - lp1);        // body: band-passed noise
+                lp2 += 0.02f * (n - lp2);
+                const float hi = n - 0.6f * prev;
+                prev = n;
+                return (float) (0.35 * hi * std::exp (-x * 22.0) + 0.9 * (lp1 - lp2) * std::exp (-x * 28.0)
+                                + 0.4 * std::sin (juce::MathConstants<double>::twoPi * 190.0 * x) * std::exp (-x * 30.0));
+            }, g);
+        }
+        void hat (juce::AudioBuffer<float>& b, double t, float g = 1.0f, bool open = false)
+        {
+            float prev = 0.0f;
+            add (b, t, (int) ((open ? 0.3 : 0.06) * sr), [this, &prev, open] (int, double x)
+            {
+                const float n = noise(), d = n - prev;
+                prev = n;
+                return (float) (0.18 * d * std::exp (-x * (open ? 12.0 : 70.0)));
+            }, g);
+        }
+    };
+
+    /** style: 0 house, 1 hip-hop, 2 drum&bass, 3 rock, 4 reggaeton. 'drift' = tempo change over the whole piece. */
+    juce::AudioBuffer<float> pattern (double sr, int style, double bpm, int bars, double offset = 0.0, double human = 0.0,
+                                      double drift = 0.0)
+    {
+        Synth sy { sr };
+        const double beat = 60.0 / bpm;
+        const double beatsTotal = bars * 4.0;
+        auto T = [&] (double b) { return offset + beat * (b + 0.5 * (drift / beatsTotal) * b * b); };
+        const bool loop = offset == 0.0 && human == 0.0 && drift == 0.0;
+        const int len = (int) std::round ((loop ? bars * 4 * beat : T (beatsTotal) + 1.0) * sr);
+        juce::AudioBuffer<float> b (1, len + (int) sr);
+        b.clear();
+        for (int s16 = 0; s16 < bars * 16; ++s16)
+        {
+            const int pos = s16 % 16;
+            const double t = T (s16 / 4.0) + (human > 0.0 ? (sy.rng.nextDouble() - 0.5) * 2.0 * human : 0.0);
+            switch (style)
+            {
+                case 0:
+                    if (pos % 4 == 0) sy.kick (b, t);
+                    if (pos == 4 || pos == 12) sy.snare (b, t, 0.8f);
+                    if (pos % 2 == 1) sy.hat (b, t, 0.8f);
+                    else if (pos % 4 == 2) sy.hat (b, t, 0.6f, true);
+                    break;
+                case 1:
+                    if (pos == 0 || pos == 7 || pos == 10) sy.kick (b, t);
+                    if (pos == 4 || pos == 12) sy.snare (b, t, 0.9f);
+                    if (pos % 2 == 0) sy.hat (b, t, 0.7f);
+                    break;
+                case 2:
+                    if (pos == 0 || pos == 10) sy.kick (b, t);
+                    if (pos == 4 || pos == 12) sy.snare (b, t, 0.9f);
+                    sy.hat (b, t, 0.5f);
+                    break;
+                case 3:
+                    if (pos == 0 || pos == 8 || pos == 10) sy.kick (b, t);
+                    if (pos == 4 || pos == 12) sy.snare (b, t);
+                    if (pos % 2 == 0) sy.hat (b, t, 0.6f);
+                    break;
+                default:
+                    if (pos % 4 == 0) sy.kick (b, t);
+                    if (pos == 3 || pos == 6 || pos == 11 || pos == 14) sy.snare (b, t, 0.8f);
+                    if (pos % 2 == 0) sy.hat (b, t, 0.4f);
+                    break;
+            }
+        }
+        if (loop)   // wrap the decay of the last hits around, like a real loop
+            for (int i = 0; i < (int) sr && len + i < b.getNumSamples(); ++i)
+                b.addSample (0, i, b.getSample (0, len + i));
+        b.setSize (1, len, true);
+        b.applyGain (0.9f / juce::jmax (1.0e-6f, b.getMagnitude (0, len)));
+        return b;
+    }
+}
+
+/** Tempo + downbeat detection on synthetic drum loops of many styles and lengths. */
+static int bpmTest()
+{
+    const double sr = 44100.0;
+    struct Case { const char* name; int style; double bpm; int bars; double offset; };
+    const Case cases[] = {
+        { "house 124, 1 bar", 0, 124.0, 1, 0.0 },   { "house 124, 2 bars", 0, 124.0, 2, 0.0 },
+        { "house 128, 8 bars + 0.37 s", 0, 128.0, 8, 0.37 }, { "house 160, 4 bars", 0, 160.0, 4, 0.0 },
+        { "hip-hop 75, 1 bar", 1, 75.0, 1, 0.0 },   { "hip-hop 90, 2 bars", 1, 90.0, 2, 0.0 },
+        { "drum & bass 174, 2 bars", 2, 174.0, 2, 0.0 }, { "rock 140, 4 bars", 3, 140.0, 4, 0.0 },
+        { "reggaeton 95, 4 bars", 4, 95.0, 4, 0.0 },
+    };
+    int ok = 0, n = 0;
+    for (const auto& c : cases)
+    {
+        ++n;
+        const auto b = drums::pattern (sr, c.style, c.bpm, c.bars, c.offset);
+        const auto a = analyseAudio (b, sr);
+        const bool tempoOk = std::abs (a.bpm - c.bpm) < 0.5;
+        const double bar = 240.0 / c.bpm;
+        double d = std::fmod (a.firstBeat - c.offset, bar);
+        if (d > bar * 0.5) d -= bar;
+        if (d < -bar * 0.5) d += bar;
+        const bool downOk = std::abs (d) < 0.02;
+        ok += tempoOk && downOk ? 1 : 0;
+        std::cout << "  " << (tempoOk && downOk ? "ok  " : "FAIL") << "  " << c.name << ": " << a.bpm << " BPM, bar 1 at "
+                  << juce::String (a.firstBeat, 3) << " s\n";
+    }
+    std::cout << "tempo detection: " << ok << "/" << n << "\n";
+    return ok >= n - 1 ? 0 : 1;
+}
+
+/** Auto-Warp on a live-style performance: drifting tempo + human timing. */
+static int autoWarpTest()
+{
+    const double sr = 44100.0;
+    int fails = 0;
+    {
+        std::cout << "rock, tempo drifting 6 %, +-12 ms timing:\n";
+        const auto b = drums::pattern (sr, 3, 100.0, 16, 0.0, 0.012, 0.06);
+        if (warpCheck (b, sr, 2, false) < 0.75) ++fails;
+    }
+    {
+        std::cout << "hip-hop 92 with a pickup, +-15 ms timing:\n";
+        const auto b = drums::pattern (sr, 1, 92.0, 8, 0.12, 0.015);
+        if (warpCheck (b, sr, 2, false) < 0.75) ++fails;
+    }
+    {
+        std::cout << "house 124 loop (already on the grid - must stay there):\n";
+        const auto b = drums::pattern (sr, 0, 124.0, 4);
+        if (warpCheck (b, sr, 2, false) < 0.75) ++fails;
+    }
+    std::cout << "auto-warp: " << (fails == 0 ? "ok" : "FAIL") << "\n";
+    return fails;
 }
 
 /** Project file round trip. */
@@ -483,8 +701,33 @@ int main (int argc, char** argv)
 
     if (args[0] == "enginetest")
         return engineTest();
+    if (args[0] == "warpcheck" && args.size() >= 2)
+    {
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        juce::AudioBuffer<float> buf;
+        double sr = 0.0;
+        juce::String err;
+        if (! readAudioFile (fm, juce::File::getCurrentWorkingDirectory().getChildFile (args[1]), buf, sr, err))
+        {
+            std::cerr << err << "\n";
+            return 1;
+        }
+        int sub = 1;
+        juce::File out;
+        for (int i = 2; i < args.size(); ++i)
+        {
+            if (args[i] == "--sub" && i + 1 < args.size()) sub = args[++i].getIntValue();
+            else if (args[i] == "--out" && i + 1 < args.size()) out = juce::File::getCurrentWorkingDirectory().getChildFile (args[++i]);
+        }
+        return warpCheck (buf, sr, sub, std::getenv ("VERBOSE") != nullptr, out) >= 0.9 ? 0 : 1;
+    }
     if (args[0] == "projecttest")
         return projectTest();
+    if (args[0] == "bpmtest")
+        return bpmTest();
+    if (args[0] == "autowarptest")
+        return autoWarpTest();
     if (args[0] == "keytest")
         return keyTest();
     if (args[0] == "quantizetest")

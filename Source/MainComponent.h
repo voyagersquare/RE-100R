@@ -145,6 +145,7 @@ private:
     juce::Slider clickVolume;
     PillToggle reverseToggle { "REVERSE" };
     juce::TextButton trimButton { "Trim" }, fadeButton { "Fades" }, gridButton { "Grid" };
+    juce::TextButton halfBpmButton { ":2" }, doubleBpmButton { "x2" };
     juce::Rectangle<int> stripInfoArea;
 
     //============================================================================== body

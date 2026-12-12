@@ -30,6 +30,17 @@ rasteže click-track s jakim warpom i mjeri odstupanje klikova od markera – pr
 za sve engineove. Export koristi potpuno isti put kao reprodukcija, pa datoteka zvuči identično
 onome što ste čuli.
 
+## Novo u verziji 0.2.1
+
+* **Nova detekcija tempa (BPM)** odmah pri otvaranju datoteke, kao u Ableton Liveu: radi i za kratke
+  loopove (od 1 takta), točna na stotinku BPM-a i na dugim pjesmama, prepoznaje pola / dvostruki tempo
+  po rasporedu kicka i snarea (backbeat) i pronalazi prvu dobu (takt 1). Loopovi se prepoznaju po
+  cijelom broju taktova. Ako tempo ipak treba prepoloviti ili udvostručiti: gumbi **:2** / **x2**.
+* **Novi Auto-Warp**: prati udarce kroz cijelu datoteku (beat tracking), pa radi i kad bubnjar ubrzava
+  ili usporava. Svaka doba se postavi točno na grid (metronom), a podjele 1/8 i 1/16 na najjači udarac
+  u blizini. Udarci koji su već na gridu ostaju netaknuti.
+* Preciznije vrijeme tranzijenata (~1 ms) – i za markere koji se lijepe na udarac.
+
 ## Novo u verziji 0.2
 
 * **Spremanje projekta** (`.re100r`): markeri, tempo, BPM i grid, pitch, formant, engine, loop, trim, fade,
@@ -152,7 +163,10 @@ re100r-cli batch --bpm 128 --key Cm --format wav24 --out obradeno *.wav
 
 Testovi (pokreću se i na GitHub Actions): `synctest` (točnost warpa svih engineova), `enginetest`
 (transport, loop, trim, metronom), `keytest` (tonalitet u svih 24 tonaliteta), `quantizetest`
-(Auto-Warp na "ljudski" odsviranim udarcima), `projecttest` (spremanje / otvaranje projekta).
+(Auto-Warp na "ljudski" odsviranim udarcima), `projecttest` (spremanje / otvaranje projekta),
+`bpmtest` (BPM i prva doba za house, hip-hop, DnB, rock, reggaeton, loopove i "žive" snimke),
+`autowarptest` (nakon Auto-Warpa udarci moraju biti na gridu). `warpcheck datoteka.wav [--sub 4]`
+pokaže koliko je udaraca na gridu prije i poslije Auto-Warpa.
 
 ```bash
 re100r-cli synctest

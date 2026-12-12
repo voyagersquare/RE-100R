@@ -18,19 +18,24 @@ struct AnalysisResult
 {
     std::vector<Transient> transients;
     double bpm = 0.0;            // 0 = unknown
-    double firstBeat = 0.0;      // seconds, phase of the beat grid
+    double firstBeat = 0.0;      // seconds: position of a downbeat (bar line), in [-0.02, one bar)
     MusicalKey key;
+    std::vector<float> onsetEnvelope;   // onset novelty curve (for beat tracking)
+    double envelopeRate = 0.0;          // frames per second of onsetEnvelope
 };
 
-/** Spectral-flux onset detection + tempo estimation (autocorrelation of the novelty curve). */
+/** Spectral-flux onsets, tempo (comb-filter tempo search with loop-length snapping), downbeat and key. */
 AnalysisResult analyseAudio (const juce::AudioBuffer<float>& buffer, double sampleRate);
 
-/** Auto-warp: pins the strongest transient near every grid line (1/subdivision of a beat) onto that line.
-    The grid lives on the warped timeline at the source tempo, so a strength of 1 quantises exactly.
-    'strength' 0..1 moves each hit only part of the way (keeps some feel). */
-std::vector<WarpMarker> quantizeToGrid (const std::vector<Transient>& transients, double bpm, double gridOffset,
-                                        double sourceLength, int subdivisionsPerBeat, double strength,
-                                        float minTransientStrength = 0.1f);
+/** Dynamic-programming beat tracker (follows tempo drift). Returns beat times in seconds. */
+std::vector<double> trackBeats (const AnalysisResult&, double bpm, double sourceLength);
+
+/** Auto-warp: tracks the beats of the recording at 'bpm' (so it follows a drifting tempo), pins every beat - and,
+    with subdivisions > 1, the strongest hit near every 1/subdivision of a beat - onto the grid line it belongs to.
+    The grid lives on the warped timeline: line k is at gridOffset + k * 60 / bpm.
+    'strength' 0..1: 1 quantises exactly, less keeps part of each hit's deviation from the smoothed tempo. */
+std::vector<WarpMarker> autoWarp (const AnalysisResult&, double bpm, double gridOffset, double sourceLength,
+                                  int subdivisionsPerBeat, double strength);
 
 /** Multi-resolution min/max cache for fast waveform drawing. */
 class PeakCache

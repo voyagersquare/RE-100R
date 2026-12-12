@@ -42,6 +42,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           build\re100r_cli_artefacts\Release\re100r_cli.exe projecttest
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          build\re100r_cli_artefacts\Release\re100r_cli.exe bpmtest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          build\re100r_cli_artefacts\Release\re100r_cli.exe autowarptest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Package
         shell: pwsh
@@ -84,4 +88,4 @@ jobs:
       - run: cmake --build build
       - run: |
           C=./build/re100r_cli_artefacts/Release/re100r_cli
-          $C synctest && $C enginetest && $C keytest && $C quantizetest && $C projecttest
+          $C synctest && $C enginetest && $C keytest && $C quantizetest && $C projecttest && $C bpmtest && $C autowarptest

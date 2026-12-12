@@ -255,8 +255,19 @@ MainComponent::MainComponent()
                          });
     };
     for (auto* c : std::initializer_list<juce::Component*> { &autoWarpButton, &autoWarpOptions, &clickToggle, &clickVolume,
-                                                             &reverseToggle, &trimButton, &fadeButton, &gridButton })
+                                                             &reverseToggle, &trimButton, &fadeButton, &gridButton,
+                                                             &halfBpmButton, &doubleBpmButton })
         addAndMakeVisible (c);
+    halfBpmButton.setTooltip ("Half the source tempo (when the detected BPM is twice the felt tempo)");
+    doubleBpmButton.setTooltip ("Double the source tempo (when the detected BPM is half the felt tempo)");
+    halfBpmButton.onClick = [this]
+    {
+        if (engine.hasSource() && sourceBpm >= 40.0) { setSourceBpm (sourceBpm * 0.5); setDirty (true); }
+    };
+    doubleBpmButton.onClick = [this]
+    {
+        if (engine.hasSource() && sourceBpm <= 200.0) { setSourceBpm (sourceBpm * 2.0); setDirty (true); }
+    };
 
     // ---- body
     warpView.onMarkersEdited = [this] (bool commit) { markersEdited (commit); };
@@ -507,6 +518,8 @@ void MainComponent::resized()
         put (trimButton, 64);
         put (fadeButton, 68);
         put (gridButton, 60);
+        put (halfBpmButton, 34);
+        put (doubleBpmButton, 34);
         stripInfoArea = s.withTrimmedLeft (12);
     }
     autoWarpOptions.setButtonText (subdivName (autoWarpSubdiv) + "  |  " + juce::String ((int) std::round (autoWarpStrength * 100.0)) + " %");
@@ -1055,7 +1068,7 @@ void MainComponent::autoWarp (int subdivisions, double strength)
         return;
     }
 
-    const auto markers = quantizeToGrid (analysis.transients, sourceBpm, gridOffset, engine.getSourceLengthSeconds(),
+    const auto markers = re100r::autoWarp (analysis, sourceBpm, gridOffset, engine.getSourceLengthSeconds(),
                                          subdivisions, strength);
     if (markers.empty())
     {
