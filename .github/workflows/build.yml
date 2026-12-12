@@ -11,6 +11,8 @@ jobs:
   windows:
     name: Windows 11 x64
     runs-on: windows-latest
+    permissions:
+      contents: write   # needed to publish the GitHub Release on version tags
     steps:
       - uses: actions/checkout@v4
 
