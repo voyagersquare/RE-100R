@@ -18,7 +18,11 @@ namespace
         wm.setSourceLength ((double) inLen / sr);
         wm.setMarkers (s.markers);
         const auto tm = TimeMap::fromMap (wm, s.speed, sr, sr);
-        const int64_t outLen = (int64_t) std::llround (tm.totalOutputSamples());
+        const double lenSec = (double) inLen / sr;
+        const int64_t outStart = (int64_t) std::llround (tm.outSampleForSource (std::clamp (s.edit.trimStart, 0.0, lenSec) * sr));
+        const int64_t outEnd = s.edit.trimEnd < 0.0 ? (int64_t) std::llround (tm.totalOutputSamples())
+                                                    : (int64_t) std::llround (tm.outSampleForSource (s.edit.endOr (lenSec) * sr));
+        const int64_t outLen = outEnd - outStart;
         if (inLen <= 0 || outLen <= 0)
             return false;
 
@@ -28,7 +32,7 @@ namespace
         engine->setParams (s.params);
 
         SourceAudio src { source.getArrayOfReadPointers(), ch, inLen };
-        engine->start (src, tm, 0);
+        engine->start (src, tm, outStart);
 
         result.setSize (ch, (int) outLen, false, true, false);
         std::vector<float*> outPtrs ((size_t) ch);
@@ -37,10 +41,21 @@ namespace
         {
             const int n = (int) std::min<int64_t> (block, outLen - pos);
             for (int c = 0; c < ch; ++c) outPtrs[(size_t) c] = result.getWritePointer (c, (int) pos);
-            engine->render (src, tm, pos, outPtrs.data(), n);
+            engine->render (src, tm, outStart + pos, outPtrs.data(), n);
             if (progress && ! progress ((double) (pos + n) / (double) outLen))
                 return false;
         }
+
+        // fades
+        const double fi = s.edit.fadeIn * sr, fo = s.edit.fadeOut * sr;
+        if (fi > 0.5 || fo > 0.5)
+            for (int c = 0; c < ch; ++c)
+            {
+                float* d = result.getWritePointer (c);
+                for (int64_t i = 0; i < outLen; ++i)
+                    if ((double) i < fi || (double) (outLen - i) < fo)
+                        d[i] *= fadeGain ((double) i, (double) outLen, fi, fo);
+            }
         return true;
     }
 }

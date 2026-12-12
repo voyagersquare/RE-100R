@@ -22,6 +22,7 @@ namespace
     constexpr float overviewH = 22.0f;
     constexpr float axisH = 16.0f;
     constexpr float markerHitPx = 7.0f;
+    const juce::Colour trimColour (0xffe2b33c);
 }
 
 //==============================================================================
@@ -232,6 +233,173 @@ void WarpView::edited (bool commit)
     if (onMarkersEdited) onMarkersEdited (commit);
 }
 
+//==============================================================================
+double WarpView::trimStartOut() const noexcept { return map.warpedAt (edit.trimStart) / speed; }
+double WarpView::trimEndOut() const noexcept   { return map.warpedAt (edit.endOr (sourceLength())) / speed; }
+float WarpView::fadeHandleY() const noexcept   { return mainArea().getY() + 46.0f; }
+
+WarpView::Drag WarpView::hitEditHandle (juce::Point<float> p) const
+{
+    if (numSamples == 0) return Drag::none;
+    const auto a = mainArea();
+    if (! a.contains (p)) return Drag::none;
+
+    const float xs = timeToX (trimStartOut()), xe = timeToX (trimEndOut());
+    const float fiX = timeToX (trimStartOut() + edit.fadeIn), foX = timeToX (trimEndOut() - edit.fadeOut);
+    const float fy = fadeHandleY();
+    if (p.getDistanceFrom ({ fiX, fy }) <= 8.0f) return Drag::fadeIn;
+    if (p.getDistanceFrom ({ foX, fy }) <= 8.0f) return Drag::fadeOut;
+
+    // trim flags live in a band just above the time axis
+    const float bandBottom = a.getBottom() - axisH, bandTop = bandBottom - 26.0f;
+    if (p.y >= bandTop && p.y <= bandBottom)
+    {
+        if (p.x >= xs - 4.0f && p.x <= xs + 12.0f) return Drag::trimStart;
+        if (p.x >= xe - 12.0f && p.x <= xe + 4.0f) return Drag::trimEnd;
+    }
+    return Drag::none;
+}
+
+void WarpView::dragEdit (Drag d, double t, bool noSnap)
+{
+    const double len = sourceLength();
+    const double outLen = outLength();
+    auto toSrc = [&] (double outT)
+    {
+        double s = map.srcAt (juce::jlimit (0.0, outLen, outT) * speed);
+        if (! noSnap) s = snapSourceToTransient (s, 8.0f);
+        return s;
+    };
+
+    switch (d)
+    {
+        case Drag::trimStart:
+            edit.trimStart = juce::jlimit (0.0, juce::jmax (0.0, edit.endOr (len) - 0.05), toSrc (t));
+            if (edit.trimStart < 1.0e-4) edit.trimStart = 0.0;
+            break;
+        case Drag::trimEnd:
+        {
+            const double e = juce::jlimit (edit.trimStart + 0.05, len, toSrc (t));
+            edit.trimEnd = e >= len - 1.0e-4 ? -1.0 : e;
+            break;
+        }
+        case Drag::fadeIn:
+        {
+            const double region = trimEndOut() - trimStartOut();
+            edit.fadeIn = juce::jlimit (0.0, juce::jmax (0.0, region - edit.fadeOut), t - trimStartOut());
+            if (edit.fadeIn < 0.002) edit.fadeIn = 0.0;
+            break;
+        }
+        case Drag::fadeOut:
+        {
+            const double region = trimEndOut() - trimStartOut();
+            edit.fadeOut = juce::jlimit (0.0, juce::jmax (0.0, region - edit.fadeIn), trimEndOut() - t);
+            if (edit.fadeOut < 0.002) edit.fadeOut = 0.0;
+            break;
+        }
+        default: break;
+    }
+    // keep fades inside the (possibly shrunk) region
+    const double region = juce::jmax (0.0, trimEndOut() - trimStartOut());
+    if (edit.fadeIn + edit.fadeOut > region)
+    {
+        const double k = region / (edit.fadeIn + edit.fadeOut);
+        edit.fadeIn *= k;
+        edit.fadeOut *= k;
+    }
+}
+
+void WarpView::editChanged (bool commit)
+{
+    repaint();
+    if (onEditChanged) onEditChanged (edit, commit);
+}
+
+void WarpView::drawEditRegion (juce::Graphics& g, juce::Rectangle<float> a)
+{
+    const double len = sourceLength();
+    const float xs = timeToX (trimStartOut()), xe = timeToX (trimEndOut());
+    const float top = a.getY(), bottom = a.getBottom() - axisH;
+
+    // dim everything outside the trim region
+    g.setColour (juce::Colours::black.withAlpha (0.55f));
+    if (xs > a.getX()) g.fillRect (juce::Rectangle<float> (a.getX(), top, xs - a.getX(), a.getHeight()));
+    if (xe < a.getRight()) g.fillRect (juce::Rectangle<float> (xe, top, a.getRight() - xe, a.getHeight()));
+
+    // fades: shade the attenuated part and draw the gain curve
+    const float fy = fadeHandleY();
+    auto drawFade = [&] (float x0, float x1, bool in)
+    {
+        if (std::abs (x1 - x0) < 1.0f) return;
+        juce::Path curve, shade;
+        const int steps = juce::jlimit (8, 200, (int) std::abs (x1 - x0) / 3);
+        for (int i = 0; i <= steps; ++i)
+        {
+            const float k = (float) i / (float) steps;
+            const float gain = in ? std::sin (k * juce::MathConstants<float>::halfPi)
+                                  : std::cos (k * juce::MathConstants<float>::halfPi);
+            const juce::Point<float> pt (x0 + (x1 - x0) * k, bottom - (bottom - fy) * gain);
+            if (i == 0) curve.startNewSubPath (pt); else curve.lineTo (pt);
+        }
+        shade = curve;
+        shade.lineTo (x1, top);
+        shade.lineTo (x0, top);
+        shade.closeSubPath();
+        g.setColour (juce::Colours::black.withAlpha (0.32f));
+        g.fillPath (shade);
+        g.setColour (trimColour.withAlpha (0.85f));
+        g.strokePath (curve, juce::PathStrokeType (1.5f));
+    };
+    drawFade (xs, timeToX (trimStartOut() + edit.fadeIn), true);
+    drawFade (timeToX (trimEndOut() - edit.fadeOut), xe, false);
+
+    // trim edges with flags (only drawn as lines once actually trimmed)
+    auto drawEdge = [&] (float x, bool start, bool active, bool hot)
+    {
+        if (active)
+        {
+            g.setColour (trimColour.withAlpha (0.9f));
+            g.fillRect (x - 0.75f, top, 1.5f, bottom - top);
+        }
+        juce::Path flag;
+        const float fx = start ? x : x - 10.0f, fyTop = bottom - 24.0f;
+        flag.addRoundedRectangle (fx, fyTop, 10.0f, 22.0f, 2.0f);
+        g.setColour (trimColour.withAlpha (hot ? 1.0f : (active ? 0.85f : 0.45f)));
+        g.fillPath (flag);
+        g.setColour (juce::Colours::black.withAlpha (0.6f));
+        for (int i = 0; i < 3; ++i)
+            g.fillRect (fx + 3.0f, fyTop + 7.0f + i * 3.5f, 4.0f, 1.0f);
+    };
+    drawEdge (xs, true, edit.trimStart > 0.0, hoveredHandle == Drag::trimStart || drag == Drag::trimStart);
+    drawEdge (xe, false, edit.endOr (len) < len, hoveredHandle == Drag::trimEnd || drag == Drag::trimEnd);
+
+    // fade handles
+    auto drawHandle = [&] (float x, bool hot, bool active)
+    {
+        auto r = juce::Rectangle<float> (9.0f, 9.0f).withCentre ({ x, fy });
+        g.setColour (hot ? trimColour : (active ? trimColour.withAlpha (0.8f) : Colours::panelBg));
+        g.fillRect (r);
+        g.setColour (trimColour.withAlpha (active || hot ? 1.0f : 0.6f));
+        g.drawRect (r, 1.2f);
+    };
+    drawHandle (timeToX (trimStartOut() + edit.fadeIn), hoveredHandle == Drag::fadeIn || drag == Drag::fadeIn, edit.fadeIn > 0.0);
+    drawHandle (timeToX (trimEndOut() - edit.fadeOut), hoveredHandle == Drag::fadeOut || drag == Drag::fadeOut, edit.fadeOut > 0.0);
+
+    if (drag == Drag::fadeIn || drag == Drag::fadeOut || drag == Drag::trimStart || drag == Drag::trimEnd)
+    {
+        juce::String t;
+        if (drag == Drag::fadeIn)  t = "Fade in " + juce::String (edit.fadeIn * 1000.0, 0) + " ms";
+        if (drag == Drag::fadeOut) t = "Fade out " + juce::String (edit.fadeOut * 1000.0, 0) + " ms";
+        if (drag == Drag::trimStart) t = "Trim start " + formatTime (edit.trimStart);
+        if (drag == Drag::trimEnd)   t = "Trim end " + formatTime (edit.endOr (len));
+        const float x = drag == Drag::fadeIn || drag == Drag::trimStart ? juce::jmax (xs, timeToX (trimStartOut() + edit.fadeIn)) + 8.0f
+                                                                         : juce::jmin (xe, timeToX (trimEndOut() - edit.fadeOut)) - 128.0f;
+        g.setFont (Fonts::bold (11.5f));
+        g.setColour (trimColour);
+        g.drawText (t, juce::Rectangle<float> (x, fy - 7.0f, 120.0f, 14.0f), drag == Drag::fadeIn || drag == Drag::trimStart ? juce::Justification::left : juce::Justification::right);
+    }
+}
+
 void WarpView::deleteSelectedMarker()
 {
     if (selected >= 0 && selected < map.size())
@@ -281,10 +449,10 @@ void WarpView::paint (juce::Graphics& g)
         drawGrid (g, main, ruler);
         g.setColour (Colours::textDim);
         g.setFont (Fonts::bold (18.0f));
-        g.drawText ("Drop an audio file here or click Open", main, juce::Justification::centred);
+        g.drawText ("Drop an audio file or project here, or use File", main, juce::Justification::centred);
         g.setFont (Fonts::regular (13.0f));
         g.setColour (Colours::textFaint);
-        g.drawText ("WAV  AIFF  FLAC  MP3  OGG", main.translated (0.0f, 26.0f), juce::Justification::centred);
+        g.drawText ("WAV  AIFF  FLAC  MP3  OGG  .re100r", main.translated (0.0f, 26.0f), juce::Justification::centred);
         drawOverview (g, overviewArea());
         return;
     }
@@ -306,6 +474,7 @@ void WarpView::paint (juce::Graphics& g)
         juce::Graphics::ScopedSaveState ss (g);
         g.reduceClipRegion (main.toNearestInt());
         drawWaveform (g, main);
+        drawEditRegion (g, main);
         drawCurveAndMarkers (g, main);
     }
 
@@ -626,18 +795,20 @@ void WarpView::drawOverview (juce::Graphics& g, juce::Rectangle<float> a)
 //==============================================================================
 void WarpView::mouseMove (const juce::MouseEvent& e)
 {
-    const int h = numSamples > 0 ? hitMarker (e.position) : -1;
-    if (h != hovered)
+    const auto eh = hitEditHandle (e.position);
+    const int h = numSamples > 0 && eh == Drag::none ? hitMarker (e.position) : -1;
+    if (h != hovered || eh != hoveredHandle)
     {
         hovered = h;
+        hoveredHandle = eh;
         repaint();
     }
-    setMouseCursor (h >= 0 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+    setMouseCursor (h >= 0 || eh != Drag::none ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
 }
 
 void WarpView::mouseExit (const juce::MouseEvent&)
 {
-    if (hovered >= 0) { hovered = -1; repaint(); }
+    if (hovered >= 0 || hoveredHandle != Drag::none) { hovered = -1; hoveredHandle = Drag::none; repaint(); }
 }
 
 void WarpView::mouseDown (const juce::MouseEvent& e)
@@ -658,6 +829,14 @@ void WarpView::mouseDown (const juce::MouseEvent& e)
     if (e.mods.isPopupMenu())
     {
         showContextMenu (e);
+        return;
+    }
+
+    if (const auto eh = hitEditHandle (e.position); eh != Drag::none)
+    {
+        drag = eh;
+        editAtDragStart = edit;
+        repaint();
         return;
     }
 
@@ -747,6 +926,14 @@ void WarpView::mouseDrag (const juce::MouseEvent& e)
             repaint();
             break;
         }
+        case Drag::trimStart:
+        case Drag::trimEnd:
+        case Drag::fadeIn:
+        case Drag::fadeOut:
+            if (! dragMoved) break;
+            dragEdit (drag, t, e.mods.isAltDown());
+            editChanged (false);
+            break;
         case Drag::none: break;
     }
 }
@@ -756,6 +943,13 @@ void WarpView::mouseUp (const juce::MouseEvent& e)
     const auto d = drag;
     drag = Drag::none;
     setMouseCursor (hovered >= 0 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+
+    if (d == Drag::trimStart || d == Drag::trimEnd || d == Drag::fadeIn || d == Drag::fadeOut)
+    {
+        if (edit != editAtDragStart) editChanged (true);
+        repaint();
+        return;
+    }
 
     if ((d == Drag::marker || d == Drag::markerSource) && dragMoved)
     {
@@ -775,6 +969,16 @@ void WarpView::mouseUp (const juce::MouseEvent& e)
 void WarpView::mouseDoubleClick (const juce::MouseEvent& e)
 {
     if (numSamples == 0 || ! mainArea().contains (e.position) || e.mods.isPopupMenu()) return;
+
+    if (const auto eh = hitEditHandle (e.position); eh != Drag::none)
+    {
+        if (eh == Drag::trimStart) edit.trimStart = 0.0;
+        if (eh == Drag::trimEnd)   edit.trimEnd = -1.0;
+        if (eh == Drag::fadeIn)    edit.fadeIn = 0.0;
+        if (eh == Drag::fadeOut)   edit.fadeOut = 0.0;
+        editChanged (true);
+        return;
+    }
 
     const int h = hitMarker (e.position);
     if (h >= 0)
@@ -829,6 +1033,11 @@ void WarpView::showContextMenu (const juce::MouseEvent& e)
     m.addItem (4, "Clear all markers", map.size() > 0);
     m.addSeparator();
     m.addItem (5, "Loop this segment");
+    m.addSeparator();
+    m.addItem (8, "Trim start here");
+    m.addItem (9, "Trim end here");
+    m.addItem (10, "Remove trim and fades", edit != EditRegion());
+    m.addSeparator();
     m.addItem (7, "Zoom to fit");
 
     m.showMenuAsync (juce::PopupMenu::Options().withMousePosition(),
@@ -877,6 +1086,9 @@ void WarpView::showContextMenu (const juce::MouseEvent& e)
                                  break;
                              }
                              case 7: self.zoomToFit(); break;
+                             case 8: self.dragEdit (Drag::trimStart, t, false); self.editChanged (true); break;
+                             case 9: self.dragEdit (Drag::trimEnd, t, false); self.editChanged (true); break;
+                             case 10: self.edit = EditRegion(); self.editChanged (true); break;
                              default: break;
                          }
                      });

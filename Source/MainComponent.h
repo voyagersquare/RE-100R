@@ -4,10 +4,14 @@
 
 #include "audio/AudioEngine.h"
 #include "dsp/Analysis.h"
+#include "Project.h"
+#include "ui/BatchWindow.h"
 #include "ui/Controls.h"
 #include "ui/LevelMeter.h"
 #include "ui/SpectrumView.h"
 #include "ui/WarpView.h"
+
+#include <optional>
 
 namespace re100r
 {
@@ -27,58 +31,100 @@ public:
     bool isInterestedInFileDrag (const juce::StringArray&) override;
     void filesDropped (const juce::StringArray&, int, int) override;
 
-    void loadFile (const juce::File&);
+    /** Opens an audio file or a .re100r project (asks about unsaved changes first). */
+    void openFile (const juce::File&);
+    /** Called when the window wants to close: asks about unsaved changes, then quits. */
+    void requestQuit();
+
+    /** Window title changes (project name + unsaved marker). */
+    std::function<void (const juce::String&)> onTitleChanged;
 
 private:
     void timerCallback() override;
 
+    //============================================================================== files & project
+    void showFileMenu();
     void openFileDialog();
+    void loadAudio (const juce::File&, std::optional<ProjectState> state);
+    void loadProject (const juce::File&);
+    void applyProjectState (const ProjectState&);
+    ProjectState captureProjectState() const;
+    void saveProject (std::function<void (bool)> done = {});
+    void saveProjectAs (std::function<void (bool)> done = {});
+    bool writeProject (const juce::File&);
+    void confirmDiscard (std::function<void()> then);
+    void setDirty (bool);
+    void updateTitle();
+    void showBatch();
+
     void exportDialog();
-    void startExport (const juce::File&, int formatId);
+    void startExport (const juce::File&, ExportFormat);
     void showSettings();
     void showHelp();
 
+    //============================================================================== editing
     void togglePlay();
     void markersEdited (bool commit);
     void pushUndo();
     void undo();
     void redo();
     void updateUndoButtons();
+    void resetUndo();
 
+    void autoWarp (int subdivisions, double strength);
+    void showAutoWarpMenu();
+    void showTrimMenu();
+    void showFadeMenu();
+    void showKeyMenu();
+    void setReversed (bool);
+    void setGridOffset (double);
+    void editRegionChanged (const EditRegion&, bool commit);
+
+    MusicalKey sourceKey() const;
+    void updateKeyBox();
     void setSourceBpm (double bpm);
     void setSpeedFromTempoKnob();
     void updateBpmBoxes();
     void updateStretchParams();
     void updateLoop();
+    void updateMetronome();
     void saveSettings();
 
-    // ---- model
+    //============================================================================== model
     std::unique_ptr<juce::PropertiesFile> settings;
     AudioEngine engine;
     WarpMap warpMap;
     PeakCache peaks;
     AnalysisResult analysis;
-    juce::File currentFile;
-    double sourceBpm = 120.0;
+    juce::File currentFile, projectFile;
+    bool dirty = false;
+    double sourceBpm = 120.0, gridOffset = 0.0;
     bool bpmDetected = false;
+    MusicalKey keyOverride;
     double speed = 1.0;
     bool loopOn = false;
     double loopStartSrc = 0.0, loopEndSrc = 0.0;
+    EditRegion edit;
+    bool reversed = false;
     bool normaliseExport = false;
+    int autoWarpSubdiv = 2;
+    double autoWarpStrength = 1.0;
     juce::String status;
     std::vector<std::vector<WarpMarker>> undoStack, redoStack;
     std::vector<WarpMarker> lastCommitted;
     juce::ThreadPool pool { 2 };
     std::atomic<int> loadGeneration { 0 };
     bool loading = false;
+    bool applyingState = false;
+    std::unique_ptr<BatchWindow> batchWindow;
 
-    // ---- header
+    //============================================================================== header
     juce::Rectangle<int> logoArea;
     bool compactLogo = false;
     std::vector<int> separators;
     IconButton undoButton { IconButton::Icon::undo, "Undo (Ctrl+Z)" };
     IconButton redoButton { IconButton::Icon::redo, "Redo (Ctrl+Y)" };
-    juce::TextButton openButton { "Open" }, exportButton { "Export" };
+    juce::TextButton fileButton { "File" }, exportButton { "Export" };
     IconButton playButton { IconButton::Icon::play, "Play / Pause (Space)" };
     IconButton stopButton { IconButton::Icon::stop, "Stop and return (Enter)" };
     IconButton loopButton { IconButton::Icon::loop, "Loop (L) - drag in the ruler to set a region", true };
@@ -87,10 +133,21 @@ private:
     PillToggle keepFormants { "KEEP" };
     ValueBox srcBpmBox { "SOURCE BPM", "Tempo of the original audio (double-click to edit)" };
     ValueBox targetBpmBox { "TARGET BPM", "Playback tempo (double-click to edit)" };
+    ClickBox keyBox { "KEY", "Detected key and the key after pitch shifting - click to transpose to another key" };
     juce::ComboBox engineBox;
     juce::TextButton metersButton { "Meters" }, settingsButton { "Settings" }, helpButton { "?" };
 
-    // ---- body
+    //============================================================================== tool strip
+    juce::Rectangle<int> stripArea;
+    std::vector<int> stripSeparators;
+    juce::TextButton autoWarpButton { "Auto-Warp" }, autoWarpOptions;
+    PillToggle clickToggle { "CLICK" };
+    juce::Slider clickVolume;
+    PillToggle reverseToggle { "REVERSE" };
+    juce::TextButton trimButton { "Trim" }, fadeButton { "Fades" }, gridButton { "Grid" };
+    juce::Rectangle<int> stripInfoArea;
+
+    //============================================================================== body
     WarpView warpView;
     SpectrumView spectrum;
     LevelMeter meter;

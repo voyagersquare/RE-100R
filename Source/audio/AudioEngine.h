@@ -5,6 +5,7 @@
 
 #include "dsp/StretchEngines.h"
 #include "dsp/WarpMap.h"
+#include "dsp/EditRegion.h"
 
 #include <atomic>
 
@@ -73,6 +74,11 @@ public:
     void setOutputGainDb (float db)                         { outputGain.store (juce::Decibels::decibelsToGain (db)); }
     void setBypass (bool b)                                 { bypass.store (b); }
     void setLoop (bool enabled, double startSrcSeconds, double endSrcSeconds);
+    /** Trim (source seconds) + fades (output seconds) for playback. */
+    void setEditRegion (const EditRegion&);
+    /** Metronome on the beat grid: grid lines at gridOffset + k * 60/sourceBpm on the warped timeline. */
+    void setMetronome (bool enabled, float volumeDb);
+    void setGrid (double sourceBpm, double gridOffset);
 
     //============================================================================== transport
     void play();
@@ -102,6 +108,7 @@ private:
     void rebuildEngine();              // (holds stateLock)
     void renderSegment (float* const* out, int numSamples, const TimeMap&);
     void meterInput (const TimeMap&, int numSamples);
+    void addClicks (float* const* outputs, int numOut, int offset, int n, int64_t o0, int64_t o1, const TimeMap&);
 
     juce::AudioDeviceManager deviceManager;
     juce::AudioFormatManager formatManager;
@@ -132,10 +139,16 @@ private:
     std::atomic<double> sourcePosition { 0.0 }, pendingSeek { -1.0 };
     std::atomic<bool>  loopEnabled { false };
     std::atomic<double> loopStart { 0.0 }, loopEnd { 0.0 };
+    std::atomic<double> trimStart { 0.0 }, trimEnd { -1.0 }, fadeIn { 0.0 }, fadeOut { 0.0 };
+    std::atomic<bool>   clickOn { false };
+    std::atomic<float>  clickGain { 0.25f };
+    std::atomic<double> gridBpm { 0.0 }, gridOffset { 0.0 };
 
     // ---- audio thread
     int64_t outPos = 0;
     bool wasBypassed = false;
+    int clickLeft = 0;
+    double clickPhase = 0.0, clickInc = 0.0, clickEnv = 0.0, clickDecay = 0.0;
     juce::AudioBuffer<float> renderBuffer;
     std::vector<float> monoScratch;
 

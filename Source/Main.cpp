@@ -14,8 +14,9 @@ public:
     {
         setUsingNativeTitleBar (true);
         setContentOwned (content = new MainComponent(), true);
+        content->onTitleChanged = [this] (const juce::String& t) { setName (t); };
         setResizable (true, true);
-        setResizeLimits (1360, 640, 10000, 10000);
+        setResizeLimits (1460, 640, 10000, 10000);
         centreWithSize (getWidth(), getHeight());
         setVisible (true);
     }
@@ -39,7 +40,7 @@ public:
 
         const auto arg = commandLine.unquoted().trim();
         if (arg.isNotEmpty() && juce::File::isAbsolutePath (arg) && juce::File (arg).existsAsFile())
-            window->content->loadFile (juce::File (arg));
+            window->content->openFile (juce::File (arg));
     }
 
     void shutdown() override
@@ -48,13 +49,17 @@ public:
         juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
     }
 
-    void systemRequestedQuit() override { quit(); }
+    void systemRequestedQuit() override
+    {
+        if (window != nullptr) window->content->requestQuit();
+        else quit();
+    }
 
     void anotherInstanceStarted (const juce::String& commandLine) override
     {
         const auto arg = commandLine.unquoted().trim();
         if (window != nullptr && juce::File::isAbsolutePath (arg) && juce::File (arg).existsAsFile())
-            window->content->loadFile (juce::File (arg));
+            window->content->openFile (juce::File (arg));
     }
 
 private:

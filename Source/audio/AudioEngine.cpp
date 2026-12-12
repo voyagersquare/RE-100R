@@ -1,5 +1,7 @@
 #include "AudioEngine.h"
 
+#include "dsp/AudioFileIO.h"
+
 #include <cmath>
 
 namespace re100r
@@ -57,24 +59,7 @@ AudioEngine::~AudioEngine()
 bool AudioEngine::decodeFile (juce::AudioFormatManager& fm, const juce::File& file, juce::AudioBuffer<float>& out,
                               double& sampleRate, juce::String& error)
 {
-    std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
-    if (reader == nullptr)
-    {
-        error = "Unsupported or damaged audio file: " + file.getFileName();
-        return false;
-    }
-
-    if (reader->lengthInSamples <= 0 || reader->lengthInSamples > (juce::int64) std::numeric_limits<int>::max() / 2)
-    {
-        error = "The file is empty or too long.";
-        return false;
-    }
-
-    const int channels = (int) juce::jlimit (1u, 2u, reader->numChannels);
-    out.setSize (channels, (int) reader->lengthInSamples);
-    reader->read (&out, 0, (int) reader->lengthInSamples, 0, true, channels > 1);
-    sampleRate = reader->sampleRate;
-    return true;
+    return readAudioFile (fm, file, out, sampleRate, error);
 }
 
 void AudioEngine::setSource (juce::AudioBuffer<float>&& buffer, double sampleRate)
@@ -166,14 +151,37 @@ void AudioEngine::setLoop (bool enabled, double startSrc, double endSrc)
     loopEnabled.store (enabled);
 }
 
+void AudioEngine::setEditRegion (const EditRegion& e)
+{
+    trimStart.store (e.trimStart);
+    trimEnd.store (e.trimEnd);
+    fadeIn.store (e.fadeIn);
+    fadeOut.store (e.fadeOut);
+}
+
+void AudioEngine::setMetronome (bool enabled, float volumeDb)
+{
+    clickGain.store (juce::Decibels::decibelsToGain (volumeDb));
+    clickOn.store (enabled);
+}
+
+void AudioEngine::setGrid (double bpm, double offset)
+{
+    gridOffset.store (offset);
+    gridBpm.store (bpm);
+}
+
 //==============================================================================
 void AudioEngine::play()
 {
     if (! hasSource())
         return;
     const double len = getSourceLengthSeconds();
-    if (sourcePosition.load() >= len - 0.01)
-        seekToSource (0.0);
+    const double t0 = juce::jlimit (0.0, len, trimStart.load());
+    const double t1 = trimEnd.load() < 0.0 ? len : juce::jlimit (0.0, len, trimEnd.load());
+    const double pos = sourcePosition.load();
+    if (pos >= t1 - 0.01 || pos < t0)
+        seekToSource (t0);
     needsStart.store (true);
     playing.store (true);
 }
@@ -183,7 +191,8 @@ void AudioEngine::pause()   { playing.store (false); }
 void AudioEngine::stop()
 {
     playing.store (false);
-    seekToSource (loopEnabled.load() && loopEnd.load() > loopStart.load() ? loopStart.load() : 0.0);
+    seekToSource (loopEnabled.load() && loopEnd.load() > loopStart.load() ? juce::jmax (trimStart.load(), loopStart.load())
+                                                                          : trimStart.load());
 }
 
 void AudioEngine::seekToSource (double srcSeconds)
@@ -280,18 +289,24 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const*, int, fl
 
     while (done < numSamples)
     {
-        const int64_t endOut = (int64_t) std::llround (map.totalOutputSamples());
+        // trim region on the output timeline
+        const double t0 = juce::jmax (0.0, trimStart.load());
+        const int64_t startOut = (int64_t) std::llround (map.outSampleForSource (t0 * rate));
+        const int64_t endOut = trimEnd.load() < 0.0 ? (int64_t) std::llround (map.totalOutputSamples())
+                                                    : (int64_t) std::llround (map.outSampleForSource (trimEnd.load() * rate));
         const bool region = loopEnabled.load() && loopEnd.load() > loopStart.load() + 0.01;
-        const int64_t loopStartOut = region ? (int64_t) std::llround (map.outSampleForSource (loopStart.load() * rate)) : 0;
+        const int64_t loopStartOut = region ? std::max (startOut, (int64_t) std::llround (map.outSampleForSource (loopStart.load() * rate)))
+                                            : startOut;
         const int64_t boundary = region ? std::min (endOut, (int64_t) std::llround (map.outSampleForSource (loopEnd.load() * rate)))
                                         : endOut;
 
-        if (outPos >= boundary || outPos < 0)
+        if (outPos >= boundary || outPos < startOut)
         {
-            if (loopEnabled.load())
+            if (loopEnabled.load() || outPos < startOut)
             {
-                outPos = loopStartOut;
+                outPos = loopStartOut >= boundary ? startOut : loopStartOut;
                 needsStart.store (true);
+                clickLeft = 0;
             }
             else
             {
@@ -307,6 +322,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const*, int, fl
 
         SourceAudio src { playback.getArrayOfReadPointers(), playback.getNumChannels(), playback.getNumSamples() };
         const bool byp = bypass.load();
+        const int64_t blockStart = outPos;
 
         if (byp)
         {
@@ -330,6 +346,20 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const*, int, fl
             outPos += n;
         }
 
+        // ---- fades (relative to the trim region), gain
+        const double fi = fadeIn.load() * rate, fo = fadeOut.load() * rate;
+        const double regionLen = (double) (endOut - startOut);
+        const double step = (double) (outPos - blockStart) / (double) n;
+        if ((fi > 0.5 && (double) (blockStart - startOut) < fi) || (fo > 0.5 && (double) (endOut - outPos) < fo))
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const float g = fadeGain ((double) (blockStart - startOut) + i * step, regionLen, fi, fo);
+                for (int c = 0; c < ch; ++c)
+                    renderBuffer.getWritePointer (c)[i] *= g;
+            }
+        }
+
         // ---- output: gain, routing (mono -> both sides), metering, analyser
         renderBuffer.applyGain (0, n, gain);
         for (int c = 0; c < numOut; ++c)
@@ -348,10 +378,58 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const*, int, fl
         }
         outFifo.push (mono, n);
 
+        if (clickOn.load())
+            addClicks (outputs, numOut, done, n, blockStart, outPos, map);
+
         done += n;
     }
 
     sourcePosition.store (juce::jlimit (0.0, (double) playback.getNumSamples(), map.srcSampleAt ((double) outPos)) / rate);
+}
+
+void AudioEngine::addClicks (float* const* outputs, int numOut, int offset, int n, int64_t o0, int64_t o1, const TimeMap& map)
+{
+    const double bpm = gridBpm.load();
+    const double rate = deviceRate.load();
+    if (bpm <= 0.0 || o1 <= o0)
+        return;
+
+    const double beat = 60.0 / bpm;                 // warped seconds
+    const double off = gridOffset.load();
+    const float g = clickGain.load();
+    const double step = (double) (o1 - o0) / (double) n;   // output samples per rendered sample (1 unless bypassed)
+
+    // first beat at or after o0
+    const double w0 = (double) o0 / rate * map.speed;
+    auto k = (int64_t) std::ceil ((w0 - off) / beat - 1.0e-9);
+
+    double nextBeatOut = map.outSampleForWarped (off + (double) k * beat);
+    for (int i = 0; i < n; ++i)
+    {
+        const double o = (double) o0 + i * step;
+        if (o >= nextBeatOut)
+        {
+            const bool accent = ((k % 4) + 4) % 4 == 0;
+            clickInc = juce::MathConstants<double>::twoPi * (accent ? 1760.0 : 1320.0) / rate;
+            clickPhase = 0.0;
+            clickEnv = accent ? 1.0 : 0.6;
+            clickDecay = std::exp (-1.0 / (0.007 * rate));
+            clickLeft = (int) (0.04 * rate);
+            ++k;
+            nextBeatOut = map.outSampleForWarped (off + (double) k * beat);
+        }
+
+        if (clickLeft > 0)
+        {
+            const float v = (float) (std::sin (clickPhase) * clickEnv) * g;
+            clickPhase += clickInc;
+            clickEnv *= clickDecay;
+            --clickLeft;
+            for (int c = 0; c < numOut; ++c)
+                if (outputs[c] != nullptr)
+                    outputs[c][offset + i] += v;
+        }
+    }
 }
 
 void AudioEngine::meterInput (const TimeMap& map, int numSamples)

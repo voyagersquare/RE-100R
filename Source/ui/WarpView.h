@@ -4,6 +4,7 @@
 #include "Controls.h"
 #include "dsp/WarpMap.h"
 #include "dsp/Analysis.h"
+#include "dsp/EditRegion.h"
 
 #include <functional>
 
@@ -36,6 +37,12 @@ public:
     void clearMarkers();
     int  getSelectedMarker() const noexcept              { return selected; }
 
+    /** Trim + fades (drawn as dimmed edges and fade curves with draggable handles). */
+    void setEditRegion (const EditRegion& e)             { edit = e; repaint(); }
+    const EditRegion& getEditRegion() const noexcept     { return edit; }
+    /** commit == true at the end of a gesture. */
+    std::function<void (const EditRegion&, bool commit)> onEditChanged;
+
     /** commit == true at the end of a gesture (undo point). */
     std::function<void (bool commit)> onMarkersEdited;
     std::function<void (double srcSeconds)> onSeek;
@@ -53,7 +60,7 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
 private:
-    enum class Drag { none, marker, markerSource, pan, loop, overview };
+    enum class Drag { none, marker, markerSource, pan, loop, overview, trimStart, trimEnd, fadeIn, fadeOut };
 
     // geometry
     juce::Rectangle<float> rulerArea() const;
@@ -66,6 +73,14 @@ private:
     float curveYForRate (double rate, juce::Rectangle<float> a) const noexcept;
 
     int hitMarker (juce::Point<float> p) const;
+    Drag hitEditHandle (juce::Point<float> p) const;
+    double sourceLength() const noexcept                 { return sampleRate > 0 ? (double) numSamples / sampleRate : 0.0; }
+    double trimStartOut() const noexcept;
+    double trimEndOut() const noexcept;
+    float fadeHandleY() const noexcept;
+    void dragEdit (Drag, double outTime, bool noSnap);
+    void editChanged (bool commit);
+    void drawEditRegion (juce::Graphics&, juce::Rectangle<float>);
     double snapWarped (double warped) const;
     double snapSourceToTransient (double src, float pixelTolerance) const;
     void clampView();
@@ -100,6 +115,8 @@ private:
     double dragStartTime = 0.0, dragStartViewStart = 0.0, grabOffset = 0.0;
     std::vector<WarpMarker> markersAtDragStart;
     double loopDragAnchor = 0.0;
+    EditRegion edit, editAtDragStart;
+    Drag hoveredHandle = Drag::none;
 
     juce::ComboBox rangeBox;
     IconButton optionsButton { IconButton::Icon::gear, "View options" };

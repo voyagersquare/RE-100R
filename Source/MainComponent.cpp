@@ -1,5 +1,7 @@
 #include "MainComponent.h"
 #include "dsp/OfflineRenderer.h"
+#include "dsp/AudioFileIO.h"
+#include "dsp/KeyDetection.h"
 
 namespace re100r
 {
@@ -7,8 +9,11 @@ namespace re100r
 namespace
 {
     constexpr int headerH = 76;
+    constexpr int stripH = 38;
     constexpr int footerH = 24;
     constexpr int meterW = 104;
+    constexpr int keyIdBase = 1000;     // popup ids for the 24 keys: base + tonic + (minor ? 12 : 0)
+    constexpr int sourceKeyIdBase = 2000;
 
     juce::String signedValue (double v, int decimals, const juce::String& unit)
     {
@@ -20,13 +25,23 @@ namespace
         return s.retainCharacters ("-+0123456789.,").replaceCharacter (',', '.').getDoubleValue();
     }
 
+    juce::String arrow() { return juce::String::fromUTF8 ("\xe2\x86\x92"); }
+
+    juce::String msText (double seconds)
+    {
+        return seconds >= 1.0 ? juce::String (seconds, seconds == std::floor (seconds) ? 0 : 1) + " s"
+                              : juce::String ((int) std::round (seconds * 1000.0)) + " ms";
+    }
+
+    juce::String subdivName (int s) { return "1/" + juce::String (4 * s); }
+
     //==========================================================================
     class ExportJob final : public juce::ThreadWithProgressWindow
     {
     public:
-        ExportJob (const juce::AudioBuffer<float>& src, double sr, RenderSettings rs, juce::File f, int fmt)
+        ExportJob (const juce::AudioBuffer<float>& src, double sr, RenderSettings rs, juce::File f, ExportFormat fmt)
             : ThreadWithProgressWindow ("Exporting " + f.getFileName(), true, true),
-              source (src), sampleRate (sr), settings (std::move (rs)), file (std::move (f)), formatId (fmt) {}
+              source (src), sampleRate (sr), settings (std::move (rs)), file (std::move (f)), format (fmt) {}
 
         void run() override
         {
@@ -45,36 +60,7 @@ namespace
             }
 
             setStatusMessage ("Writing file...");
-            std::unique_ptr<juce::AudioFormat> format;
-            int bits = 24;
-            auto sampleFormat = juce::AudioFormatWriterOptions::SampleFormat::integral;
-            switch (formatId)
-            {
-                case 2: format = std::make_unique<juce::WavAudioFormat>(); bits = 32; sampleFormat = juce::AudioFormatWriterOptions::SampleFormat::floatingPoint; break;
-                case 3: format = std::make_unique<juce::WavAudioFormat>(); bits = 16; break;
-                case 4: format = std::make_unique<juce::AiffAudioFormat>(); break;
-                case 5: format = std::make_unique<juce::FlacAudioFormat>(); break;
-                default: format = std::make_unique<juce::WavAudioFormat>(); break;
-            }
-
-            juce::TemporaryFile temp (file);
-            {
-                std::unique_ptr<juce::OutputStream> os (temp.getFile().createOutputStream().release());
-                if (os == nullptr) { error = "Cannot write to " + file.getFullPathName(); return; }
-
-                const auto opts = juce::AudioFormatWriterOptions().withSampleRate (sampleRate)
-                                      .withNumChannels (out.getNumChannels()).withBitsPerSample (bits)
-                                      .withSampleFormat (sampleFormat);
-                auto writer = format->createWriterFor (os, opts);
-                if (writer == nullptr) { error = "This format does not support these settings."; return; }
-                if (! writer->writeFromAudioSampleBuffer (out, 0, out.getNumSamples()))
-                {
-                    error = "Writing failed (disk full?).";
-                    return;
-                }
-            }
-            if (! temp.overwriteTargetFileWithTemporary())
-                error = "Cannot replace " + file.getFullPathName();
+            writeAudioFile (file, out, sampleRate, format, error);
             setProgress (1.0);
         }
 
@@ -95,9 +81,23 @@ namespace
         double sampleRate;
         RenderSettings settings;
         juce::File file;
-        int formatId;
+        ExportFormat format;
         juce::String error;
     };
+
+    void addKeyItems (juce::PopupMenu& m, int idBase, const MusicalKey& ticked, bool enabled)
+    {
+        for (int minor = 0; minor < 2; ++minor)
+        {
+            juce::PopupMenu::Item header;
+            m.addSectionHeader (minor ? "Minor" : "Major");
+            for (int t = 0; t < 12; ++t)
+            {
+                const MusicalKey k { t, minor == 1, 1.0f };
+                m.addItem (idBase + t + minor * 12, keyName (k), enabled, ticked.isValid() && ticked == k);
+            }
+        }
+    }
 }
 
 //==============================================================================
@@ -127,18 +127,18 @@ MainComponent::MainComponent()
     // ---- header
     for (auto* b : { &undoButton, &redoButton, &playButton, &stopButton, &loopButton })
         addAndMakeVisible (b);
-    for (auto* b : { &openButton, &exportButton, &bypassButton, &metersButton, &settingsButton, &helpButton })
+    for (auto* b : { &fileButton, &exportButton, &bypassButton, &metersButton, &settingsButton, &helpButton })
         addAndMakeVisible (b);
 
     undoButton.onClick = [this] { undo(); };
     redoButton.onClick = [this] { redo(); };
-    openButton.onClick = [this] { openFileDialog(); };
-    openButton.setTooltip ("Open an audio file (Ctrl+O)");
+    fileButton.onClick = [this] { showFileMenu(); };
+    fileButton.setTooltip ("Open audio or project, save project, batch processing");
     exportButton.onClick = [this] { exportDialog(); };
     exportButton.setTooltip ("Render the stretched / warped audio to a file (Ctrl+E)");
     playButton.onClick = [this] { togglePlay(); };
     stopButton.onClick = [this] { engine.stop(); };
-    loopButton.onClick = [this] { loopOn = loopButton.getToggleState(); updateLoop(); };
+    loopButton.onClick = [this] { loopOn = loopButton.getToggleState(); updateLoop(); setDirty (true); };
 
     bypassButton.setClickingTogglesState (true);
     bypassButton.setTooltip ("Play the original audio without stretching (B)");
@@ -146,22 +146,23 @@ MainComponent::MainComponent()
 
     tempoKnob.setSkewForCentre (100.0);
     tempoKnob.slider().setTooltip ("Global tempo (double-click resets to 100 %)");
-    tempoKnob.onChange = [this] (double) { setSpeedFromTempoKnob(); };
+    tempoKnob.onChange = [this] (double) { setSpeedFromTempoKnob(); setDirty (true); };
     pitchKnob.slider().setTooltip ("Pitch shift in semitones (independent of tempo)");
-    pitchKnob.onChange = [this] (double) { updateStretchParams(); };
+    pitchKnob.onChange = [this] (double) { updateStretchParams(); updateKeyBox(); setDirty (true); };
     formantKnob.slider().setTooltip ("Formant shift in semitones");
-    formantKnob.onChange = [this] (double) { updateStretchParams(); };
-    gainKnob.onChange = [this] (double v) { engine.setOutputGainDb ((float) v); };
+    formantKnob.onChange = [this] (double) { updateStretchParams(); setDirty (true); };
+    gainKnob.onChange = [this] (double v) { engine.setOutputGainDb ((float) v); setDirty (true); };
     gainKnob.slider().setTooltip ("Output gain");
     keepFormants.setTooltip ("Preserve formants when pitch shifting (natural voices)");
-    keepFormants.onClick = [this] { updateStretchParams(); };
-    for (auto* c : std::initializer_list<juce::Component*> { &tempoKnob, &pitchKnob, &formantKnob, &gainKnob, &keepFormants, &srcBpmBox, &targetBpmBox })
+    keepFormants.onClick = [this] { updateStretchParams(); setDirty (true); };
+    for (auto* c : std::initializer_list<juce::Component*> { &tempoKnob, &pitchKnob, &formantKnob, &gainKnob, &keepFormants,
+                                                             &srcBpmBox, &targetBpmBox, &keyBox })
         addAndMakeVisible (c);
 
     srcBpmBox.onEdit = [this] (const juce::String& t)
     {
         const double b = parseNumber (t);
-        if (b >= 20.0 && b <= 400.0) setSourceBpm (b);
+        if (b >= 20.0 && b <= 400.0) { setSourceBpm (b); setDirty (true); }
         updateBpmBoxes();
     };
     targetBpmBox.onEdit = [this] (const juce::String& t)
@@ -171,6 +172,7 @@ MainComponent::MainComponent()
             tempoKnob.setValue (juce::jlimit (25.0, 400.0, 100.0 * b / sourceBpm));
         updateBpmBoxes();
     };
+    keyBox.onClick = [this] { showKeyMenu(); };
 
     for (int i = 0; i < (int) EngineType::numEngines; ++i)
         engineBox.addItem (juce::String::fromUTF8 (engineName ((EngineType) i)), i + 1);
@@ -180,6 +182,8 @@ MainComponent::MainComponent()
     {
         engine.setEngineType ((EngineType) (engineBox.getSelectedId() - 1));
         settings->setValue ("engine", engineBox.getSelectedId());
+        setDirty (true);
+        repaint (footerArea);
     };
     engineBox.setSelectedId (juce::jlimit (1, (int) EngineType::numEngines, settings->getIntValue ("engine", 1)), juce::sendNotificationSync);
     addAndMakeVisible (engineBox);
@@ -192,6 +196,68 @@ MainComponent::MainComponent()
     helpButton.onClick = [this] { showHelp(); };
     helpButton.setTooltip ("Shortcuts and help");
 
+    // ---- tool strip
+    autoWarpSubdiv = juce::jlimit (1, 4, settings->getIntValue ("autoWarpSubdiv", 2));
+    if (autoWarpSubdiv == 3) autoWarpSubdiv = 2;
+    autoWarpStrength = juce::jlimit (0.25, 1.0, settings->getDoubleValue ("autoWarpStrength", 1.0));
+    autoWarpButton.setTooltip ("Quantise: align every hit to the beat grid with one click (Q). Undo with Ctrl+Z.");
+    autoWarpButton.onClick = [this] { autoWarp (autoWarpSubdiv, autoWarpStrength); };
+    autoWarpOptions.setTooltip ("Auto-Warp grid and strength");
+    autoWarpOptions.onClick = [this] { showAutoWarpMenu(); };
+
+    clickToggle.setTooltip ("Metronome on the beat grid to check the warp (C). Not included in the export.");
+    clickToggle.onClick = [this] { updateMetronome(); setDirty (true); };
+    clickVolume.setSliderStyle (juce::Slider::LinearHorizontal);
+    clickVolume.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+    clickVolume.setRange (-36.0, 0.0, 0.5);
+    clickVolume.setValue (-12.0, juce::dontSendNotification);
+    clickVolume.setDoubleClickReturnValue (true, -12.0);
+    clickVolume.setPopupDisplayEnabled (true, true, this);
+    clickVolume.setTextValueSuffix (" dB");
+    clickVolume.setTooltip ("Metronome volume");
+    clickVolume.setColour (juce::Slider::thumbColourId, Colours::accentBright);
+    clickVolume.setColour (juce::Slider::trackColourId, Colours::accent);
+    clickVolume.setColour (juce::Slider::backgroundColourId, Colours::valueBox);
+    clickVolume.onValueChange = [this] { updateMetronome(); };
+    clickVolume.onDragEnd = [this] { setDirty (true); };
+
+    reverseToggle.setTooltip ("Reverse the whole recording (playback and export)");
+    reverseToggle.onClick = [this] { setReversed (reverseToggle.getToggleState()); };
+    trimButton.setTooltip ("Trim: drag the yellow flags at the bottom of the waveform, or use this menu");
+    trimButton.onClick = [this] { showTrimMenu(); };
+    fadeButton.setTooltip ("Fade in / out: drag the small squares at the top of the waveform, or use this menu");
+    fadeButton.onClick = [this] { showFadeMenu(); };
+    gridButton.setTooltip ("Beat grid: downbeat position, half / double tempo");
+    gridButton.onClick = [this]
+    {
+        juce::PopupMenu m;
+        const bool has = engine.hasSource();
+        m.addItem (1, "Set downbeat (bar 1) at playhead", has);
+        m.addItem (2, "Reset grid to detected", has && bpmDetected);
+        m.addSeparator();
+        m.addItem (3, "Half tempo  (" + juce::String (sourceBpm * 0.5, 2) + " BPM)", has && sourceBpm >= 40.0);
+        m.addItem (4, "Double tempo  (" + juce::String (sourceBpm * 2.0, 2) + " BPM)", has && sourceBpm <= 200.0);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&gridButton),
+                         [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+                         {
+                             if (safe == nullptr || r == 0) return;
+                             auto& s = *safe;
+                             if (r == 1)
+                             {
+                                 const double bar = 4.0 * 60.0 / s.sourceBpm;
+                                 const double w = s.warpMap.warpedAt (s.engine.getSourcePosition());
+                                 s.setGridOffset (w - std::floor (w / bar) * bar);
+                             }
+                             if (r == 2) { s.gridOffset = s.analysis.firstBeat; s.setSourceBpm (s.analysis.bpm); }
+                             if (r == 3) s.setSourceBpm (s.sourceBpm * 0.5);
+                             if (r == 4) s.setSourceBpm (s.sourceBpm * 2.0);
+                             s.setDirty (true);
+                         });
+    };
+    for (auto* c : std::initializer_list<juce::Component*> { &autoWarpButton, &autoWarpOptions, &clickToggle, &clickVolume,
+                                                             &reverseToggle, &trimButton, &fadeButton, &gridButton })
+        addAndMakeVisible (c);
+
     // ---- body
     warpView.onMarkersEdited = [this] (bool commit) { markersEdited (commit); };
     warpView.onSeek = [this] (double s) { engine.seekToSource (s); };
@@ -201,7 +267,9 @@ MainComponent::MainComponent()
         loopEndSrc = s1;
         if (! loopOn && s1 > s0 + 0.01) { loopOn = true; loopButton.setToggleState (true, juce::dontSendNotification); }
         updateLoop();
+        setDirty (true);
     };
+    warpView.onEditChanged = [this] (const EditRegion& e, bool commit) { editRegionChanged (e, commit); };
     warpView.setSnap (settings->getBoolValue ("snap", true));
     warpView.onViewOptionsChanged = [this] { settings->setValue ("snap", warpView.getSnap()); };
     addAndMakeVisible (warpView);
@@ -225,14 +293,21 @@ MainComponent::MainComponent()
     noFocus (*this);
 
     updateBpmBoxes();
+    updateKeyBox();
     updateUndoButtons();
+    updateMetronome();
     setWantsKeyboardFocus (true);
-    setSize (1560, 860);
+
+    const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
+    const int screenW = display != nullptr ? display->userBounds.getWidth() : 1920;
+    const int screenH = display != nullptr ? display->userBounds.getHeight() : 1080;
+    setSize (juce::jlimit (1460, 1680, screenW - 40), juce::jlimit (640, 900, screenH - 60));
     startTimerHz (30);
 }
 
 MainComponent::~MainComponent()
 {
+    batchWindow = nullptr;
     loadGeneration.fetch_add (1);
     pool.removeAllJobs (true, 4000);
     saveSettings();
@@ -242,6 +317,8 @@ void MainComponent::saveSettings()
 {
     if (auto xml = engine.getDeviceManager().createStateXml())
         settings->setValue ("audioDevice", xml.get());
+    settings->setValue ("autoWarpSubdiv", autoWarpSubdiv);
+    settings->setValue ("autoWarpStrength", autoWarpStrength);
     settings->saveIfNeeded();
 }
 
@@ -289,6 +366,28 @@ void MainComponent::paint (juce::Graphics& g)
     for (int x : separators)
         drawVerticalSeparator (g, x, 12, headerH - 12);
 
+    // tool strip
+    g.setColour (Colours::headerBg.darker (0.25f));
+    g.fillRect (stripArea);
+    g.setColour (Colours::divider);
+    g.fillRect (stripArea.removeFromBottom (1));
+    for (int x : stripSeparators)
+        drawVerticalSeparator (g, x, stripArea.getY() + 9, stripArea.getBottom() - 8);
+    if (engine.hasSource())
+    {
+        const double len = engine.getSourceLengthSeconds();
+        juce::String info;
+        if (edit.isTrimmed (len))
+            info << "Trim " << formatTime (edit.trimStart) << " - " << formatTime (edit.endOr (len)) << "     ";
+        if (edit.fadeIn > 0.0) info << "Fade in " << msText (edit.fadeIn) << "     ";
+        if (edit.fadeOut > 0.0) info << "Fade out " << msText (edit.fadeOut) << "     ";
+        if (reversed) info << "Reversed     ";
+        info << "Grid " << juce::String (sourceBpm, 2) << " BPM, bar 1 at " << formatTime (gridOffset / speed);
+        g.setFont (Fonts::regular (12.0f));
+        g.setColour (Colours::textDim);
+        g.drawText (info, stripInfoArea, juce::Justification::centredRight, true);
+    }
+
     // footer
     auto f = footerArea;
     g.setColour (Colours::headerBg);
@@ -304,11 +403,13 @@ void MainComponent::paint (juce::Graphics& g)
     {
         const double inLen = engine.getSourceLengthSeconds();
         const double outLen = warpMap.warpedLength() / speed;
-        left << currentFile.getFileName() << "    " << juce::String (engine.getSourceSampleRate() / 1000.0, 1) << " kHz  "
+        left << (projectFile.existsAsFile() ? projectFile.getFileName() + "  |  " : juce::String()) << currentFile.getFileName()
+             << "    " << juce::String (engine.getSourceSampleRate() / 1000.0, 1) << " kHz  "
              << (engine.getSource().getNumChannels() > 1 ? "stereo" : "mono") << "    " << formatTime (inLen) << "  "
-             << juce::String::fromUTF8 ("\xe2\x86\x92") << "  " << formatTime (outLen) << "    "
+             << arrow() << "  " << formatTime (outLen) << "    "
              << engineShortName (engine.getEngineType()) << " engine";
         if (bpmDetected) left << "    detected " << juce::String (analysis.bpm, 2) << " BPM";
+        if (analysis.key.isValid()) left << ", " << keyName (analysis.key);
     }
     else
         left = "No file loaded";
@@ -330,8 +431,8 @@ void MainComponent::resized()
     auto header = r.removeFromTop (headerH).reduced (12, 0);
     footerArea = r.removeFromBottom (footerH);
 
-    // the full header needs ~1470 px; on narrower windows the wordmark collapses to the icon
-    compactLogo = header.getWidth() < 1500;
+    // the full header needs ~1570 px; on narrower windows the wordmark collapses to the icon
+    compactLogo = header.getWidth() < 1575;
 
     separators.clear();
     const int btnH = 30;
@@ -346,7 +447,7 @@ void MainComponent::resized()
     gap (4);
     redoButton.setBounds (centreY (take (30), btnH));
     sep();
-    openButton.setBounds (centreY (take (60), btnH));
+    fileButton.setBounds (centreY (take (56), btnH));
     gap (6);
     exportButton.setBounds (centreY (take (68), btnH));
     sep();
@@ -374,6 +475,8 @@ void MainComponent::resized()
     srcBpmBox.setBounds (centreY (take (74), 40));
     gap (6);
     targetBpmBox.setBounds (centreY (take (74), 40));
+    gap (6);
+    keyBox.setBounds (centreY (take (96), 40));
     sep();
 
     // right-hand group
@@ -383,7 +486,30 @@ void MainComponent::resized()
     header.removeFromRight (6);
     metersButton.setBounds (centreY (header.removeFromRight (72), btnH));
     header.removeFromRight (12);
-    engineBox.setBounds (centreY (header.withWidth (juce::jlimit (130, 200, header.getWidth())), btnH));
+    engineBox.setBounds (centreY (header.withWidth (juce::jlimit (120, 200, header.getWidth())), btnH));
+
+    // tool strip
+    stripArea = r.removeFromTop (stripH);
+    {
+        auto s = stripArea.reduced (12, 0);
+        stripSeparators.clear();
+        const int h = 26;
+        auto put = [&] (juce::Component& c, int w) { c.setBounds (s.removeFromLeft (w).withSizeKeepingCentre (w, h)); s.removeFromLeft (6); };
+        auto ssep = [&] { s.removeFromLeft (6); stripSeparators.push_back (s.getX()); s.removeFromLeft (12); };
+        put (autoWarpButton, 92);
+        put (autoWarpOptions, 104);
+        ssep();
+        put (clickToggle, 76);
+        put (clickVolume, 90);
+        ssep();
+        put (reverseToggle, 96);
+        ssep();
+        put (trimButton, 64);
+        put (fadeButton, 68);
+        put (gridButton, 60);
+        stripInfoArea = s.withTrimmedLeft (12);
+    }
+    autoWarpOptions.setButtonText (subdivName (autoWarpSubdiv) + "  |  " + juce::String ((int) std::round (autoWarpStrength * 100.0)) + " %");
 
     // body
     if (metersButton.getToggleState())
@@ -394,7 +520,7 @@ void MainComponent::resized()
     else
         meter.setVisible (false);
 
-    const int specH = juce::jlimit (150, 300, (int) (r.getHeight() * 0.32));
+    const int specH = juce::jlimit (140, 300, (int) (r.getHeight() * 0.30));
     spectrum.setBounds (r.removeFromBottom (specH));
     warpView.setBounds (r);
 }
@@ -429,11 +555,12 @@ void MainComponent::togglePlay()
 bool MainComponent::keyPressed (const juce::KeyPress& k)
 {
     const auto mods = k.getModifiers();
-    const int code = k.getKeyCode();
+    int code = k.getKeyCode();
+    if (code >= 'a' && code <= 'z') code += 'A' - 'a';
 
     if (code == juce::KeyPress::spaceKey)              { togglePlay(); return true; }
     if (code == juce::KeyPress::returnKey)             { engine.stop(); return true; }
-    if (code == juce::KeyPress::homeKey)               { engine.seekToSource (0.0); return true; }
+    if (code == juce::KeyPress::homeKey)               { engine.seekToSource (edit.trimStart); return true; }
     if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey) { warpView.deleteSelectedMarker(); return true; }
 
     if (mods.isCommandDown())
@@ -442,13 +569,18 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         if (code == 'Z') { undo(); return true; }
         if (code == 'Y') { redo(); return true; }
         if (code == 'O') { openFileDialog(); return true; }
+        if (code == 'S' && mods.isShiftDown()) { saveProjectAs(); return true; }
+        if (code == 'S') { saveProject(); return true; }
         if (code == 'E') { exportDialog(); return true; }
+        if (code == 'B') { showBatch(); return true; }
         return false;
     }
 
     const auto c = juce::CharacterFunctions::toUpperCase (k.getTextCharacter());
     if (c == 'L') { loopButton.triggerClick(); return true; }
     if (c == 'B') { bypassButton.triggerClick(); return true; }
+    if (c == 'C') { clickToggle.triggerClick(); return true; }
+    if (c == 'Q') { autoWarp (autoWarpSubdiv, autoWarpStrength); return true; }
     if (c == '0') { warpView.zoomToFit(); return true; }
     if (c == '+' || c == '=') { warpView.zoomBy (0.66, warpMap.warpedAt (engine.getSourcePosition()) / speed); return true; }
     if (c == '-') { warpView.zoomBy (1.5, warpMap.warpedAt (engine.getSourcePosition()) / speed); return true; }
@@ -459,46 +591,162 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
 bool MainComponent::isInterestedInFileDrag (const juce::StringArray& files)
 {
     for (auto& f : files)
-        if (engine.getFormatManager().findFormatForFileExtension (juce::File (f).getFileExtension()) != nullptr)
+    {
+        const juce::File file (f);
+        if (file.hasFileExtension (ProjectState::fileExtension)
+            || engine.getFormatManager().findFormatForFileExtension (file.getFileExtension()) != nullptr)
             return true;
+    }
     return false;
 }
 
 void MainComponent::filesDropped (const juce::StringArray& files, int, int)
 {
+    juce::Array<juce::File> audio;
     for (auto& f : files)
-        if (engine.getFormatManager().findFormatForFileExtension (juce::File (f).getFileExtension()) != nullptr)
-        {
-            loadFile (juce::File (f));
-            return;
-        }
+    {
+        const juce::File file (f);
+        if (file.hasFileExtension (ProjectState::fileExtension)) { openFile (file); return; }
+        if (engine.getFormatManager().findFormatForFileExtension (file.getFileExtension()) != nullptr) audio.add (file);
+    }
+    if (audio.size() == 1)
+        openFile (audio[0]);
+    else if (audio.size() > 1)
+    {
+        // several files: that is a batch job
+        showBatch();
+        if (batchWindow != nullptr) batchWindow->getContent().addFiles (audio);
+    }
+}
+
+void MainComponent::showFileMenu()
+{
+    const bool has = engine.hasSource() && ! loading;
+    juce::PopupMenu m;
+    m.addItem (1, "Open audio or project...", true, false);
+    m.addSeparator();
+    m.addItem (2, "Save project", has);
+    m.addItem (3, "Save project as...", has);
+    m.addSeparator();
+    m.addItem (4, "Export audio...", has);
+    m.addItem (5, "Batch processing...");
+
+    // recent projects
+    juce::RecentlyOpenedFilesList recent;
+    recent.restoreFromString (settings->getValue ("recent"));
+    recent.removeNonExistentFiles();
+    if (recent.getNumFiles() > 0)
+    {
+        juce::PopupMenu sub;
+        recent.createPopupMenuItems (sub, 100, false, true);
+        m.addSeparator();
+        m.addSubMenu ("Recent", sub);
+    }
+
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&fileButton),
+                     [safe = juce::Component::SafePointer<MainComponent> (this), recent] (int r)
+                     {
+                         if (safe == nullptr || r == 0) return;
+                         switch (r)
+                         {
+                             case 1: safe->openFileDialog(); break;
+                             case 2: safe->saveProject(); break;
+                             case 3: safe->saveProjectAs(); break;
+                             case 4: safe->exportDialog(); break;
+                             case 5: safe->showBatch(); break;
+                             default:
+                                 if (r >= 100) safe->openFile (recent.getFile (r - 100));
+                                 break;
+                         }
+                     });
 }
 
 void MainComponent::openFileDialog()
 {
     const auto dir = juce::File (settings->getValue ("lastDir", juce::File::getSpecialLocation (juce::File::userMusicDirectory).getFullPathName()));
-    auto chooser = std::make_shared<juce::FileChooser> ("Open audio file", dir, engine.getFormatManager().getWildcardForAllFormats());
+    auto chooser = std::make_shared<juce::FileChooser> ("Open audio file or RE-100R project", dir,
+                                                        engine.getFormatManager().getWildcardForAllFormats() + ";*" + ProjectState::fileExtension);
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                           [this, chooser] (const juce::FileChooser& fc)
                           {
                               const auto f = fc.getResult();
-                              if (f.existsAsFile()) loadFile (f);
+                              if (f.existsAsFile()) openFile (f);
                           });
 }
 
-void MainComponent::loadFile (const juce::File& file)
+void MainComponent::openFile (const juce::File& file)
+{
+    confirmDiscard ([safe = juce::Component::SafePointer<MainComponent> (this), file]
+    {
+        if (safe == nullptr) return;
+        if (file.hasFileExtension (ProjectState::fileExtension))
+            safe->loadProject (file);
+        else
+        {
+            safe->projectFile = juce::File();
+            safe->loadAudio (file, std::nullopt);
+        }
+    });
+}
+
+void MainComponent::loadProject (const juce::File& file)
+{
+    ProjectState st;
+    const auto err = st.fromJson (file.loadFileAsString(), file);
+    if (err.isNotEmpty())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Cannot open project", err);
+        return;
+    }
+
+    juce::RecentlyOpenedFilesList recent;
+    recent.restoreFromString (settings->getValue ("recent"));
+    recent.addFile (file);
+    settings->setValue ("recent", recent.toString());
+
+    if (st.audioFile.existsAsFile())
+    {
+        projectFile = file;
+        loadAudio (st.audioFile, st);
+        return;
+    }
+
+    // the audio has been moved: let the user find it
+    juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::WarningIcon, "Audio file not found",
+        "The project refers to\n" + st.audioFile.getFullPathName() + "\nwhich does not exist any more.\n\nLocate the audio file?",
+        "Locate...", "Cancel", this,
+        juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<MainComponent> (this), st, file] (int r)
+        {
+            if (safe == nullptr || r != 1) return;
+            auto chooser = std::make_shared<juce::FileChooser> ("Locate " + st.audioFile.getFileName(), file.getParentDirectory(),
+                                                                safe->engine.getFormatManager().getWildcardForAllFormats());
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                  [safe, chooser, st, file] (const juce::FileChooser& fc) mutable
+                                  {
+                                      if (safe == nullptr || ! fc.getResult().existsAsFile()) return;
+                                      st.audioFile = fc.getResult();
+                                      safe->projectFile = file;
+                                      safe->loadAudio (st.audioFile, st);
+                                  });
+        }));
+}
+
+void MainComponent::loadAudio (const juce::File& file, std::optional<ProjectState> state)
 {
     const int gen = loadGeneration.fetch_add (1) + 1;
+    engine.pause();
     loading = true;
     currentFile = file;
     status.clear();
     settings->setValue ("lastDir", file.getParentDirectory().getFullPathName());
+    updateTitle();
     repaint();
 
     juce::Component::SafePointer<MainComponent> safe (this);
     auto* fm = &engine.getFormatManager();
+    const bool reverseAudio = state.has_value() && state->reversed;
 
-    pool.addJob ([safe, fm, file, gen, this]
+    pool.addJob ([safe, fm, file, gen, reverseAudio, state, this]
     {
         auto buffer = std::make_shared<juce::AudioBuffer<float>>();
         double sr = 0.0;
@@ -506,9 +754,14 @@ void MainComponent::loadFile (const juce::File& file)
         const bool ok = AudioEngine::decodeFile (*fm, file, *buffer, sr, error);
         auto result = std::make_shared<AnalysisResult>();
         if (ok && loadGeneration.load() == gen)
+        {
+            if (reverseAudio)
+                for (int ch = 0; ch < buffer->getNumChannels(); ++ch)
+                    buffer->reverse (ch, 0, buffer->getNumSamples());
             *result = analyseAudio (*buffer, sr);
+        }
 
-        juce::MessageManager::callAsync ([safe, buffer, result, sr, ok, error, gen]
+        juce::MessageManager::callAsync ([safe, buffer, result, sr, ok, error, gen, state, reverseAudio]
         {
             if (safe == nullptr || safe->loadGeneration.load() != gen) return;
             auto& self = *safe;
@@ -516,6 +769,7 @@ void MainComponent::loadFile (const juce::File& file)
             if (! ok)
             {
                 self.status = error;
+                self.projectFile = juce::File();
                 self.repaint();
                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Cannot open file", error);
                 return;
@@ -525,24 +779,207 @@ void MainComponent::loadFile (const juce::File& file)
             self.peaks.build (self.engine.getSource());
             self.analysis = *result;
 
+            // fresh session defaults
+            self.applyingState = true;
             self.warpMap.clear();
             self.warpMap.setSourceLength (self.engine.getSourceLengthSeconds());
-            self.undoStack.clear();
-            self.redoStack.clear();
-            self.lastCommitted.clear();
+            self.loopOn = false;
+            self.loopButton.setToggleState (false, juce::dontSendNotification);
             self.loopStartSrc = self.loopEndSrc = 0.0;
             self.updateLoop();
             self.engine.setWarpMap (self.warpMap);
+            self.edit = EditRegion();
+            self.engine.setEditRegion (self.edit);
+            self.warpView.setEditRegion (self.edit);
+            self.reversed = reverseAudio;
+            self.reverseToggle.setToggleState (reverseAudio, juce::dontSendNotification);
+            self.keyOverride = MusicalKey();
 
             self.bpmDetected = self.analysis.bpm > 0.0;
+            self.gridOffset = self.bpmDetected ? self.analysis.firstBeat : 0.0;
             self.warpView.setAnalysis (&self.analysis);
             self.warpView.setSource (sr, self.engine.getSource().getNumSamples());
             self.setSourceBpm (self.bpmDetected ? self.analysis.bpm : 120.0);
+            self.applyingState = false;
+
+            if (state.has_value())
+                self.applyProjectState (*state);
+
+            self.resetUndo();
             self.warpView.zoomToFit();
-            self.updateUndoButtons();
+            self.updateKeyBox();
+            self.dirty = false;
+            self.updateTitle();
+            self.resized();
             self.repaint();
         });
     });
+}
+
+void MainComponent::applyProjectState (const ProjectState& st)
+{
+    const juce::ScopedValueSetter<bool> svs (applyingState, true);
+
+    engineBox.setSelectedId ((int) st.engine + 1, juce::sendNotificationSync);
+    gridOffset = st.gridOffset;
+    setSourceBpm (st.sourceBpm);
+    tempoKnob.setValue (st.tempoPercent);
+    pitchKnob.setValue (st.pitch);
+    formantKnob.setValue (st.formant);
+    gainKnob.setValue (st.gainDb);
+    keepFormants.setToggleState (st.keepFormants, juce::dontSendNotification);
+    updateStretchParams();
+    engine.setOutputGainDb ((float) st.gainDb);
+
+    warpMap.setMarkers (st.markers);
+    engine.setWarpMap (warpMap);
+
+    loopOn = st.loopOn;
+    loopStartSrc = st.loopStart;
+    loopEndSrc = st.loopEnd;
+    loopButton.setToggleState (loopOn, juce::dontSendNotification);
+    updateLoop();
+
+    edit = st.edit;
+    engine.setEditRegion (edit);
+    warpView.setEditRegion (edit);
+
+    clickToggle.setToggleState (st.clickOn, juce::dontSendNotification);
+    clickVolume.setValue (st.clickVolumeDb, juce::dontSendNotification);
+    updateMetronome();
+    warpView.setSnap (st.snap);
+    keyOverride = st.sourceKey.isNotEmpty() ? parseKey (st.sourceKey) : MusicalKey();
+    engine.seekToSource (edit.trimStart);
+    updateKeyBox();
+}
+
+ProjectState MainComponent::captureProjectState() const
+{
+    ProjectState st;
+    st.audioFile = currentFile;
+    st.engine = engine.getEngineType();
+    st.tempoPercent = tempoKnob.getValue();
+    st.sourceBpm = sourceBpm;
+    st.gridOffset = gridOffset;
+    st.pitch = pitchKnob.getValue();
+    st.formant = formantKnob.getValue();
+    st.gainDb = gainKnob.getValue();
+    st.keepFormants = keepFormants.getToggleState();
+    st.markers = warpMap.getMarkers();
+    st.loopOn = loopOn;
+    st.loopStart = loopStartSrc;
+    st.loopEnd = loopEndSrc;
+    st.edit = edit;
+    st.reversed = reversed;
+    st.clickOn = clickToggle.getToggleState();
+    st.clickVolumeDb = clickVolume.getValue();
+    st.snap = warpView.getSnap();
+    st.sourceKey = keyOverride.isValid() ? keyName (keyOverride) : juce::String();
+    return st;
+}
+
+bool MainComponent::writeProject (const juce::File& file)
+{
+    const auto st = captureProjectState();
+    if (! file.replaceWithText (st.toJson (file)))
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Save failed",
+                                                "Cannot write " + file.getFullPathName());
+        return false;
+    }
+    projectFile = file;
+    juce::RecentlyOpenedFilesList recent;
+    recent.restoreFromString (settings->getValue ("recent"));
+    recent.addFile (file);
+    settings->setValue ("recent", recent.toString());
+    settings->setValue ("lastDir", file.getParentDirectory().getFullPathName());
+    status = "Saved " + file.getFileName();
+    dirty = false;
+    updateTitle();
+    repaint();
+    return true;
+}
+
+void MainComponent::saveProject (std::function<void (bool)> done)
+{
+    if (! engine.hasSource() || loading) { if (done) done (false); return; }
+    if (projectFile != juce::File())
+    {
+        const bool ok = writeProject (projectFile);
+        if (done) done (ok);
+        return;
+    }
+    saveProjectAs (std::move (done));
+}
+
+void MainComponent::saveProjectAs (std::function<void (bool)> done)
+{
+    if (! engine.hasSource() || loading) { if (done) done (false); return; }
+    const auto suggested = projectFile != juce::File() ? projectFile
+                                                       : currentFile.withFileExtension (ProjectState::fileExtension);
+    auto chooser = std::make_shared<juce::FileChooser> ("Save RE-100R project", suggested, juce::String ("*") + ProjectState::fileExtension);
+    chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
+                          [safe = juce::Component::SafePointer<MainComponent> (this), chooser, done] (const juce::FileChooser& fc)
+                          {
+                              if (safe == nullptr) return;
+                              auto f = fc.getResult();
+                              if (f == juce::File()) { if (done) done (false); return; }
+                              if (! f.hasFileExtension (ProjectState::fileExtension)) f = f.withFileExtension (ProjectState::fileExtension);
+                              const bool ok = safe->writeProject (f);
+                              if (done) done (ok);
+                          });
+}
+
+void MainComponent::confirmDiscard (std::function<void()> then)
+{
+    if (! dirty || ! engine.hasSource())
+    {
+        then();
+        return;
+    }
+    const auto name = projectFile != juce::File() ? projectFile.getFileName() : currentFile.getFileName();
+    juce::AlertWindow::showYesNoCancelBox (juce::MessageBoxIconType::QuestionIcon, "Unsaved changes",
+        "Save the changes to " + name + " as a project?", "Save", "Don't save", "Cancel", this,
+        juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<MainComponent> (this), then] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            if (r == 2) { then(); return; }
+            safe->saveProject ([then] (bool ok) { if (ok) then(); });
+        }));
+}
+
+void MainComponent::requestQuit()
+{
+    confirmDiscard ([] { juce::JUCEApplication::getInstance()->quit(); });
+}
+
+void MainComponent::setDirty (bool d)
+{
+    if (applyingState || loading || ! engine.hasSource() || dirty == d) return;
+    dirty = d;
+    updateTitle();
+}
+
+void MainComponent::updateTitle()
+{
+    juce::String name;
+    if (projectFile != juce::File()) name = projectFile.getFileNameWithoutExtension();
+    else if (currentFile != juce::File()) name = currentFile.getFileName();
+    const auto title = name.isEmpty() ? juce::String ("RE-100R Warp")
+                                      : name + (dirty ? " *" : "") + "  -  RE-100R Warp";
+    if (onTitleChanged) onTitleChanged (title);
+}
+
+void MainComponent::showBatch()
+{
+    if (batchWindow == nullptr)
+    {
+        batchWindow = std::make_unique<BatchWindow> (engine.getFormatManager(), *settings);
+        batchWindow->centreAroundComponent (this, batchWindow->getWidth(), batchWindow->getHeight());
+    }
+    batchWindow->getContent().setDefaults (engine.hasSource() ? sourceBpm * speed : 0.0, engine.getEngineType());
+    batchWindow->setVisible (true);
+    batchWindow->toFront (true);
 }
 
 //==============================================================================
@@ -552,6 +989,7 @@ void MainComponent::markersEdited (bool commit)
     if (commit)
     {
         pushUndo();
+        setDirty (true);
         repaint (footerArea);
     }
 }
@@ -561,6 +999,14 @@ void MainComponent::pushUndo()
     if (warpMap.getMarkers() == lastCommitted) return;
     undoStack.push_back (lastCommitted);
     if (undoStack.size() > 200) undoStack.erase (undoStack.begin());
+    redoStack.clear();
+    lastCommitted = warpMap.getMarkers();
+    updateUndoButtons();
+}
+
+void MainComponent::resetUndo()
+{
+    undoStack.clear();
     redoStack.clear();
     lastCommitted = warpMap.getMarkers();
     updateUndoButtons();
@@ -576,6 +1022,7 @@ void MainComponent::undo()
     engine.setWarpMap (warpMap);
     warpView.repaint();
     updateUndoButtons();
+    setDirty (true);
 }
 
 void MainComponent::redo()
@@ -588,6 +1035,7 @@ void MainComponent::redo()
     engine.setWarpMap (warpMap);
     warpView.repaint();
     updateUndoButtons();
+    setDirty (true);
 }
 
 void MainComponent::updateUndoButtons()
@@ -597,11 +1045,318 @@ void MainComponent::updateUndoButtons()
 }
 
 //==============================================================================
+void MainComponent::autoWarp (int subdivisions, double strength)
+{
+    if (! engine.hasSource() || loading) return;
+    if (analysis.transients.empty())
+    {
+        status = "Auto-Warp: no transients found";
+        repaint (footerArea);
+        return;
+    }
+
+    const auto markers = quantizeToGrid (analysis.transients, sourceBpm, gridOffset, engine.getSourceLengthSeconds(),
+                                         subdivisions, strength);
+    if (markers.empty())
+    {
+        status = "Auto-Warp: no hits close to the grid - check SOURCE BPM and the downbeat (Grid menu)";
+        repaint (footerArea);
+        return;
+    }
+
+    warpMap.setMarkers (markers);
+    warpView.repaint();
+    markersEdited (true);
+    status = "Auto-Warp: " + juce::String ((int) markers.size()) + " hits quantised to " + subdivName (subdivisions)
+             + (strength < 0.999 ? " at " + juce::String ((int) std::round (strength * 100.0)) + " %" : juce::String())
+             + "  (Ctrl+Z to undo)";
+    repaint (footerArea);
+}
+
+void MainComponent::showAutoWarpMenu()
+{
+    juce::PopupMenu m;
+    m.addSectionHeader ("Grid");
+    for (int s : { 1, 2, 4 })
+        m.addItem (s, subdivName (s) + (s == 1 ? "  (beats)" : s == 2 ? "  (eighths)" : "  (sixteenths)"), true, autoWarpSubdiv == s);
+    m.addSectionHeader ("Strength");
+    for (int p : { 25, 50, 75, 100 })
+        m.addItem (100 + p, juce::String (p) + " %" + (p < 100 ? "  (keeps some groove)" : ""), true,
+                   (int) std::round (autoWarpStrength * 100.0) == p);
+    m.addSeparator();
+    m.addItem (300, "Remove all warp markers", warpMap.size() > 0);
+
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&autoWarpOptions),
+                     [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+                     {
+                         if (safe == nullptr || r == 0) return;
+                         auto& s = *safe;
+                         if (r == 300) { s.warpView.clearMarkers(); return; }
+                         if (r < 100) s.autoWarpSubdiv = r;
+                         else s.autoWarpStrength = (r - 100) / 100.0;
+                         s.saveSettings();
+                         s.resized();
+                         // re-apply right away if the current markers came from Auto-Warp
+                         if (s.warpMap.size() > 0) s.autoWarp (s.autoWarpSubdiv, s.autoWarpStrength);
+                     });
+}
+
+void MainComponent::showTrimMenu()
+{
+    const bool has = engine.hasSource() && ! loading;
+    const double len = engine.getSourceLengthSeconds();
+    juce::PopupMenu m;
+    m.addItem (1, "Trim to loop region", has && loopEndSrc > loopStartSrc + 0.05);
+    m.addItem (2, "Trim start at playhead", has);
+    m.addItem (3, "Trim end at playhead", has);
+    m.addSeparator();
+    m.addItem (4, "Reset trim", has && edit.isTrimmed (len));
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&trimButton),
+                     [safe = juce::Component::SafePointer<MainComponent> (this), len] (int r)
+                     {
+                         if (safe == nullptr || r == 0) return;
+                         auto& s = *safe;
+                         auto e = s.edit;
+                         const double pos = s.engine.getSourcePosition();
+                         if (r == 1) { e.trimStart = s.loopStartSrc; e.trimEnd = s.loopEndSrc >= len - 1.0e-4 ? -1.0 : s.loopEndSrc; }
+                         if (r == 2 && pos < e.endOr (len) - 0.05) e.trimStart = pos;
+                         if (r == 3 && pos > e.trimStart + 0.05) e.trimEnd = pos;
+                         if (r == 4) { e.trimStart = 0.0; e.trimEnd = -1.0; }
+                         s.warpView.setEditRegion (e);
+                         s.editRegionChanged (e, true);
+                     });
+}
+
+void MainComponent::showFadeMenu()
+{
+    const bool has = engine.hasSource() && ! loading;
+    static const double lengths[] = { 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0 };
+    juce::PopupMenu in, out;
+    in.addItem (1, "Off", has, edit.fadeIn <= 0.0);
+    out.addItem (101, "Off", has, edit.fadeOut <= 0.0);
+    for (int i = 0; i < (int) std::size (lengths); ++i)
+    {
+        in.addItem (10 + i, msText (lengths[i]), has, std::abs (edit.fadeIn - lengths[i]) < 1.0e-6);
+        out.addItem (110 + i, msText (lengths[i]), has, std::abs (edit.fadeOut - lengths[i]) < 1.0e-6);
+    }
+    juce::PopupMenu m;
+    m.addSubMenu ("Fade in", in, has);
+    m.addSubMenu ("Fade out", out, has);
+    m.addSeparator();
+    m.addItem (200, "Remove fades", has && (edit.fadeIn > 0.0 || edit.fadeOut > 0.0));
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&fadeButton),
+                     [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+                     {
+                         if (safe == nullptr || r == 0) return;
+                         auto& s = *safe;
+                         auto e = s.edit;
+                         if (r == 1) e.fadeIn = 0.0;
+                         if (r == 101) e.fadeOut = 0.0;
+                         if (r >= 10 && r < 100) e.fadeIn = lengths[r - 10];
+                         if (r >= 110 && r < 200) e.fadeOut = lengths[r - 110];
+                         if (r == 200) e.fadeIn = e.fadeOut = 0.0;
+                         s.warpView.setEditRegion (e);
+                         s.editRegionChanged (e, true);
+                     });
+}
+
+void MainComponent::editRegionChanged (const EditRegion& e, bool commit)
+{
+    edit = e;
+    engine.setEditRegion (edit);
+    if (commit) setDirty (true);
+    repaint (stripArea);
+}
+
+void MainComponent::setGridOffset (double off)
+{
+    gridOffset = off;
+    setSourceBpm (sourceBpm);
+}
+
+void MainComponent::setReversed (bool shouldReverse)
+{
+    if (! engine.hasSource() || loading || shouldReverse == reversed)
+    {
+        reverseToggle.setToggleState (reversed, juce::dontSendNotification);
+        return;
+    }
+
+    // mirror everything that is anchored to the audio so the edit stays the same, just backwards
+    const double L = engine.getSourceLengthSeconds();
+    const double W = warpMap.warpedLength();
+    std::vector<WarpMarker> mirrored;
+    const auto& orig = warpMap.getMarkers();
+    for (const auto& m : orig)
+        mirrored.push_back ({ L - m.src, W - m.warped });
+    // the implicit (0,0) anchor becomes the end point (L, W). Markers must lie inside the file, so the anchor
+    // goes 1 ms before the end on the same slope (the last millisecond then plays 1:1).
+    if (! orig.empty())
+    {
+        const double k = orig.front().warped / juce::jmax (1.0e-9, orig.front().src);
+        const double eps = 0.001;
+        mirrored.push_back ({ L - eps, W - eps * k });
+    }
+    std::sort (mirrored.begin(), mirrored.end(), [] (auto& a, auto& b) { return a.src < b.src; });
+    // drop markers that sit on a straight line (e.g. anchors left over from reversing twice)
+    for (size_t i = 0; i < mirrored.size();)
+    {
+        const WarpMarker prev = i > 0 ? mirrored[i - 1] : WarpMarker { 0.0, 0.0 };
+        const WarpMarker next = i + 1 < mirrored.size() ? mirrored[i + 1]
+                                                        : WarpMarker { L, mirrored[i].warped + (L - mirrored[i].src) };
+        const double k1 = (mirrored[i].warped - prev.warped) / juce::jmax (1.0e-9, mirrored[i].src - prev.src);
+        const double k2 = (next.warped - mirrored[i].warped) / juce::jmax (1.0e-9, next.src - mirrored[i].src);
+        if (std::abs (k1 - k2) < 1.0e-3 * std::max (k1, k2)) mirrored.erase (mirrored.begin() + (long) i);
+        else ++i;
+    }
+
+    EditRegion e;
+    e.trimStart = L - edit.endOr (L);
+    e.trimEnd = edit.trimStart > 0.0 ? L - edit.trimStart : -1.0;
+    if (e.trimStart < 1.0e-6) e.trimStart = 0.0;
+    e.fadeIn = edit.fadeOut;
+    e.fadeOut = edit.fadeIn;
+
+    const double ls = loopEndSrc > loopStartSrc ? L - loopEndSrc : 0.0;
+    const double le = loopEndSrc > loopStartSrc ? L - loopStartSrc : 0.0;
+    const double beat = 60.0 / juce::jmax (1.0, sourceBpm);
+    const double bar = 4.0 * beat;
+    // the last bar line before W becomes bar 1 of the reversed audio
+    const double lastBar = gridOffset + std::floor ((W - gridOffset) / bar) * bar;
+    double newOffset = W - lastBar;
+    newOffset -= std::floor (newOffset / bar) * bar;
+    const double newPos = L - engine.getSourcePosition();
+
+    auto buffer = std::make_shared<juce::AudioBuffer<float>> (engine.getSource());
+    const double sr = engine.getSourceSampleRate();
+    const int gen = loadGeneration.fetch_add (1) + 1;
+    loading = true;
+    engine.pause();
+    repaint();
+
+    juce::Component::SafePointer<MainComponent> safe (this);
+    pool.addJob ([safe, buffer, sr, gen, shouldReverse, mirrored, e, ls, le, newOffset, newPos, this]
+    {
+        for (int ch = 0; ch < buffer->getNumChannels(); ++ch)
+            buffer->reverse (ch, 0, buffer->getNumSamples());
+        auto result = std::make_shared<AnalysisResult> (analyseAudio (*buffer, sr));
+        if (loadGeneration.load() != gen) return;
+
+        juce::MessageManager::callAsync ([safe, buffer, result, sr, gen, shouldReverse, mirrored, e, ls, le, newOffset, newPos]
+        {
+            if (safe == nullptr || safe->loadGeneration.load() != gen) return;
+            auto& s = *safe;
+            s.loading = false;
+            s.engine.setSource (std::move (*buffer), sr);
+            s.peaks.build (s.engine.getSource());
+            s.analysis = *result;
+            s.analysis.key = s.analysis.key.isValid() ? s.analysis.key : MusicalKey();
+            s.warpView.setAnalysis (&s.analysis);
+            s.warpView.setSource (sr, s.engine.getSource().getNumSamples());
+
+            s.reversed = shouldReverse;
+            s.reverseToggle.setToggleState (shouldReverse, juce::dontSendNotification);
+            s.warpMap.setMarkers (mirrored);
+            s.engine.setWarpMap (s.warpMap);
+            s.edit = e;
+            s.engine.setEditRegion (e);
+            s.warpView.setEditRegion (e);
+            s.loopStartSrc = ls;
+            s.loopEndSrc = le;
+            s.updateLoop();
+            s.setGridOffset (newOffset);
+            s.engine.seekToSource (newPos);
+            s.resetUndo();
+            s.updateKeyBox();
+            s.dirty = false;   // force the title refresh below
+            s.setDirty (true);
+            s.status = shouldReverse ? "Reversed" : "Normal direction";
+            s.repaint();
+        });
+    });
+}
+
+//==============================================================================
+MusicalKey MainComponent::sourceKey() const
+{
+    return keyOverride.isValid() ? keyOverride : analysis.key;
+}
+
+void MainComponent::updateKeyBox()
+{
+    const auto k = sourceKey();
+    if (! engine.hasSource() || ! k.isValid())
+    {
+        keyBox.setText (engine.hasSource() && ! loading ? "?" : "-");
+        keyBox.setHighlighted (false);
+        return;
+    }
+    const double p = pitchKnob.getValue();
+    const int semis = (int) std::round (p);
+    juce::String t = keyName (k, true);
+    if (semis != 0)
+        t << " " << arrow() << " " << keyName (transposeKey (k, semis), true);
+    if (std::abs (p - semis) > 0.05) t << "*";
+    keyBox.setText (t);
+    keyBox.setHighlighted (semis != 0);
+}
+
+void MainComponent::showKeyMenu()
+{
+    if (! engine.hasSource() || loading) return;
+    const auto k = sourceKey();
+    const int semis = (int) std::round (pitchKnob.getValue());
+
+    juce::PopupMenu m;
+    if (analysis.key.isValid())
+        m.addSectionHeader ("Detected: " + keyName (analysis.key) + "   (confidence "
+                            + juce::String ((int) std::round (juce::jlimit (0.0f, 1.0f, analysis.key.confidence) * 100.0f)) + " %)");
+    else
+        m.addSectionHeader ("Key could not be detected - set it below");
+    if (keyOverride.isValid())
+        m.addSectionHeader ("Source key set manually: " + keyName (keyOverride));
+
+    m.addItem (1, "Original key (no pitch shift)", k.isValid(), semis == 0);
+    m.addSeparator();
+    juce::PopupMenu transpose;
+    addKeyItems (transpose, keyIdBase, k.isValid() ? transposeKey (k, semis) : MusicalKey(), k.isValid());
+    m.addSubMenu ("Transpose to", transpose, k.isValid());
+
+    juce::PopupMenu source;
+    source.addItem (sourceKeyIdBase - 1, "Auto (detected)", analysis.key.isValid(), ! keyOverride.isValid());
+    source.addSeparator();
+    addKeyItems (source, sourceKeyIdBase, keyOverride, true);
+    m.addSubMenu ("Source key is...", source);
+
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&keyBox),
+                     [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+                     {
+                         if (safe == nullptr || r == 0) return;
+                         auto& s = *safe;
+                         if (r == 1) s.pitchKnob.setValue (0.0);
+                         else if (r >= keyIdBase && r < keyIdBase + 24)
+                         {
+                             const MusicalKey target { (r - keyIdBase) % 12, (r - keyIdBase) >= 12, 1.0f };
+                             s.pitchKnob.setValue (keyShiftSemitones (s.sourceKey(), target));
+                         }
+                         else if (r == sourceKeyIdBase - 1) { s.keyOverride = MusicalKey(); s.setDirty (true); }
+                         else if (r >= sourceKeyIdBase && r < sourceKeyIdBase + 24)
+                         {
+                             s.keyOverride = MusicalKey { (r - sourceKeyIdBase) % 12, (r - sourceKeyIdBase) >= 12, 1.0f };
+                             s.setDirty (true);
+                         }
+                         s.updateKeyBox();
+                     });
+}
+
+//==============================================================================
 void MainComponent::setSourceBpm (double bpm)
 {
     sourceBpm = bpm;
-    warpView.setGrid (bpm, bpmDetected ? analysis.firstBeat : 0.0);
+    warpView.setGrid (bpm, gridOffset);
+    engine.setGrid (bpm, gridOffset);
     updateBpmBoxes();
+    repaint (stripArea);
 }
 
 void MainComponent::setSpeedFromTempoKnob()
@@ -611,6 +1366,7 @@ void MainComponent::setSpeedFromTempoKnob()
     warpView.setSpeed (speed);
     updateBpmBoxes();
     repaint (footerArea);
+    repaint (stripArea);
 }
 
 void MainComponent::updateBpmBoxes()
@@ -634,21 +1390,33 @@ void MainComponent::updateLoop()
     warpView.setLoop (loopOn, loopStartSrc, loopEndSrc);
 }
 
+void MainComponent::updateMetronome()
+{
+    engine.setMetronome (clickToggle.getToggleState(), (float) clickVolume.getValue());
+    clickVolume.setAlpha (clickToggle.getToggleState() ? 1.0f : 0.45f);
+}
+
 //==============================================================================
 void MainComponent::exportDialog()
 {
-    if (! engine.hasSource())
+    if (! engine.hasSource() || loading)
         return;
 
     juce::PopupMenu m;
     m.addSectionHeader ("Export format");
-    m.addItem (1, "WAV  24-bit");
-    m.addItem (2, "WAV  32-bit float");
-    m.addItem (3, "WAV  16-bit");
-    m.addItem (4, "AIFF 24-bit");
-    m.addItem (5, "FLAC 24-bit");
+    for (int f = 1; f <= 5; ++f)
+        m.addItem (f, exportFormatName ((ExportFormat) f));
     m.addSeparator();
     m.addItem (10, "Normalise to -0.3 dBFS", true, normaliseExport);
+    if (edit != EditRegion() || reversed)
+    {
+        juce::String what;
+        if (edit.isTrimmed (engine.getSourceLengthSeconds())) what << "trim, ";
+        if (edit.fadeIn > 0.0 || edit.fadeOut > 0.0) what << "fades, ";
+        if (reversed) what << "reverse, ";
+        if (what.isNotEmpty())
+            m.addSectionHeader ("Includes " + what.dropLastCharacters (2));
+    }
 
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&exportButton),
                      [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
@@ -661,22 +1429,29 @@ void MainComponent::exportDialog()
                              return;
                          }
 
-                         const juce::String ext = r == 4 ? ".aif" : (r == 5 ? ".flac" : ".wav");
-                         const auto suggested = safe->currentFile.getSiblingFile (safe->currentFile.getFileNameWithoutExtension()
-                                                    + "_" + juce::String (safe->sourceBpm * safe->speed, 1) + "bpm" + ext);
-                         auto chooser = std::make_shared<juce::FileChooser> ("Export audio", suggested, "*" + ext);
+                         const auto format = (ExportFormat) r;
+                         const auto ext = exportFormatExtension (format);
+                         juce::String name = safe->currentFile.getFileNameWithoutExtension()
+                                             + "_" + juce::String (safe->sourceBpm * safe->speed, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + "bpm";
+                         const int semis = (int) std::round (safe->pitchKnob.getValue());
+                         if (semis != 0 && safe->sourceKey().isValid())
+                             name << "_" << keyName (transposeKey (safe->sourceKey(), semis), true).replace ("#", "s");
+                         if (safe->reversed) name << "_rev";
+                         const auto dir = safe->projectFile != juce::File() ? safe->projectFile.getParentDirectory()
+                                                                            : safe->currentFile.getParentDirectory();
+                         auto chooser = std::make_shared<juce::FileChooser> ("Export audio", dir.getChildFile (name + ext), "*" + ext);
                          chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
-                                               [safe, chooser, r, ext] (const juce::FileChooser& fc)
+                                               [safe, chooser, format, ext] (const juce::FileChooser& fc)
                                                {
                                                    auto f = fc.getResult();
                                                    if (safe == nullptr || f == juce::File()) return;
                                                    if (! f.hasFileExtension (ext)) f = f.withFileExtension (ext);
-                                                   safe->startExport (f, r);
+                                                   safe->startExport (f, format);
                                                });
                      });
 }
 
-void MainComponent::startExport (const juce::File& file, int formatId)
+void MainComponent::startExport (const juce::File& file, ExportFormat format)
 {
     engine.pause();
 
@@ -689,8 +1464,9 @@ void MainComponent::startExport (const juce::File& file, int formatId)
     rs.markers = warpMap.getMarkers();
     rs.gainDb = gainKnob.getValue();
     rs.normalise = normaliseExport;
+    rs.edit = edit;
 
-    auto* job = new ExportJob (engine.getSource(), engine.getSourceSampleRate(), std::move (rs), file, formatId);
+    auto* job = new ExportJob (engine.getSource(), engine.getSourceSampleRate(), std::move (rs), file, format);
     job->launchThread();
 }
 
@@ -718,7 +1494,11 @@ void MainComponent::showHelp()
         "Enter\tstop and return\n"
         "L\tloop on/off (drag in the top ruler to set a loop region)\n"
         "B\tbypass (hear the original)\n"
+        "C\tmetronome click on/off\n"
+        "Q\tAuto-Warp (quantise hits to the grid)\n"
         "Ctrl+O / Ctrl+E\topen / export\n"
+        "Ctrl+S / Ctrl+Shift+S\tsave project / save as\n"
+        "Ctrl+B\tbatch processing\n"
         "Ctrl+Z / Ctrl+Y\tundo / redo marker edits\n"
         "Mouse wheel\tzoom,  Shift+wheel: scroll,  drag empty area: scroll\n"
         "0 / + / -\tzoom to fit / in / out\n\n"
@@ -728,7 +1508,12 @@ void MainComponent::showHelp()
         "Shift+drag\tslide the audio under a marker\n"
         "Alt\tdisable snapping while dragging\n"
         "Double-click marker / Delete\tremove\n"
-        "Right-click\tmore options (markers at all transients, loop segment ...)\n\n"
+        "Right-click\tmore options (markers at all transients, trim, loop segment ...)\n\n"
+        "Trim and fades\n"
+        "Yellow flags (bottom)\tdrag to trim start / end\n"
+        "Small squares (top)\tdrag to set fade in / fade out\n"
+        "Double-click a handle\treset it\n\n"
+        "KEY box\tclick to transpose to another key (e.g. A min -> C min)\n\n"
         "Engines: Pro = Rubber Band R3 (best), Transient = R3 short window,\n"
         "Classic = Rubber Band R2, Fast = Signalsmith Stretch.");
 }

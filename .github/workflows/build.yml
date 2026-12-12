@@ -34,6 +34,15 @@ jobs:
       - name: Test - playback engine (transport, seek, loop, bypass)
         run: build\re100r_cli_artefacts\Release\re100r_cli.exe enginetest
 
+      - name: Test key detection, Auto-Warp and project files
+        run: |
+          build\re100r_cli_artefacts\Release\re100r_cli.exe keytest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          build\re100r_cli_artefacts\Release\re100r_cli.exe quantizetest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          build\re100r_cli_artefacts\Release\re100r_cli.exe projecttest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Package
         shell: pwsh
         run: |
@@ -73,4 +82,6 @@ jobs:
           key: deps-linux-${{ hashFiles('CMakeLists.txt') }}
       - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build
-      - run: ./build/re100r_cli_artefacts/Release/re100r_cli synctest && ./build/re100r_cli_artefacts/Release/re100r_cli enginetest
+      - run: |
+          C=./build/re100r_cli_artefacts/Release/re100r_cli
+          $C synctest && $C enginetest && $C keytest && $C quantizetest && $C projecttest

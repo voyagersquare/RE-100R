@@ -1,6 +1,7 @@
 #pragma once
 
 #include "StretchEngines.h"
+#include "EditRegion.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <functional>
@@ -16,6 +17,7 @@ struct RenderSettings
     std::vector<WarpMarker> markers;
     double                  gainDb = 0.0;
     bool                    normalise = false;
+    EditRegion              edit;    // trim + fades (reverse is applied to the source itself)
 };
 
 /** Renders the whole warped/stretched result at the source sample rate (non-realtime,

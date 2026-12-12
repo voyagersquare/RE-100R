@@ -96,6 +96,29 @@ void ValueBox::paint (juce::Graphics& g)
 }
 
 //==============================================================================
+ClickBox::ClickBox (const juce::String& cap, const juce::String& tooltip) : caption (cap)
+{
+    setTooltip (tooltip);
+    setMouseCursor (juce::MouseCursor::PointingHandCursor);
+}
+
+void ClickBox::paint (juce::Graphics& g)
+{
+    drawCaption (g, caption, getLocalBounds().removeFromTop (14));
+    auto r = getPillBounds().toFloat();
+    g.setColour (isMouseOver() ? Colours::valueBox.brighter (0.12f) : Colours::valueBox);
+    g.fillRect (r);
+    if (highlighted)
+    {
+        g.setColour (Colours::accent.withAlpha (0.8f));
+        g.drawRect (r, 1.0f);
+    }
+    g.setColour (Colours::text);
+    g.setFont (Fonts::bold (13.0f));
+    g.drawText (text, r.reduced (4.0f, 0.0f), juce::Justification::centred, true);
+}
+
+//==============================================================================
 void PillToggle::paintButton (juce::Graphics& g, bool over, bool)
 {
     auto r = getLocalBounds().toFloat().reduced (0.5f);

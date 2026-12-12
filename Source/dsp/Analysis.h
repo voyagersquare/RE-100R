@@ -2,6 +2,8 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <vector>
+#include "WarpMap.h"
+#include "KeyDetection.h"
 
 namespace re100r
 {
@@ -17,10 +19,18 @@ struct AnalysisResult
     std::vector<Transient> transients;
     double bpm = 0.0;            // 0 = unknown
     double firstBeat = 0.0;      // seconds, phase of the beat grid
+    MusicalKey key;
 };
 
 /** Spectral-flux onset detection + tempo estimation (autocorrelation of the novelty curve). */
 AnalysisResult analyseAudio (const juce::AudioBuffer<float>& buffer, double sampleRate);
+
+/** Auto-warp: pins the strongest transient near every grid line (1/subdivision of a beat) onto that line.
+    The grid lives on the warped timeline at the source tempo, so a strength of 1 quantises exactly.
+    'strength' 0..1 moves each hit only part of the way (keeps some feel). */
+std::vector<WarpMarker> quantizeToGrid (const std::vector<Transient>& transients, double bpm, double gridOffset,
+                                        double sourceLength, int subdivisionsPerBeat, double strength,
+                                        float minTransientStrength = 0.1f);
 
 /** Multi-resolution min/max cache for fast waveform drawing. */
 class PeakCache

@@ -8,6 +8,8 @@
 #include "dsp/OfflineRenderer.h"
 #include "dsp/Analysis.h"
 #include "audio/AudioEngine.h"
+#include "dsp/Batch.h"
+#include "Project.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <iostream>
@@ -129,6 +131,165 @@ static int syncTest (EngineType engine, bool realtime)
     return maxErr < 0.025 && matched == (int) clickTimes.size() ? 0 : 1;
 }
 
+
+//==============================================================================
+static void addTone (juce::AudioBuffer<float>& b, double sr, double start, double dur, double midi, float amp)
+{
+    const double f = 440.0 * std::pow (2.0, (midi - 69.0) / 12.0);
+    const int s0 = (int) (start * sr), n = (int) (dur * sr);
+    for (int i = 0; i < n && s0 + i < b.getNumSamples(); ++i)
+    {
+        const double t = i / sr;
+        const double env = std::min (1.0, t * 40.0) * std::exp (-t * 1.2) * std::min (1.0, (dur - t) * 30.0);
+        double v = 0;
+        for (int h = 1; h <= 5; ++h) v += std::sin (juce::MathConstants<double>::twoPi * f * h * t) / (h * h);
+        b.addSample (0, s0 + i, (float) (v * env * amp));
+    }
+}
+
+/** Synthesises a cadence in every key and checks the detector. */
+static int keyTest()
+{
+    const double sr = 44100.0;
+    int correct = 0, relative = 0;
+    for (int mode = 0; mode < 2; ++mode)
+        for (int tonic = 0; tonic < 12; ++tonic)
+        {
+            juce::AudioBuffer<float> b (1, (int) (sr * 8.5));
+            b.clear();
+            // scale degrees (semitones from tonic) of each chord root and quality
+            const int majorRoots[] = { 0, 5, 7, 0, 9, 5, 7, 0 };
+            const int minorRoots[] = { 0, 5, 7, 0, 8, 5, 7, 0 };
+            for (int c = 0; c < 8; ++c)
+            {
+                const int root = (mode == 0 ? majorRoots : minorRoots)[c];
+                bool minorChord;
+                if (mode == 0) minorChord = (root == 9);
+                else           minorChord = (root == 0 || root == 5);   // i, iv minor; V and VI major
+                const double base = 48 + tonic + root;
+                const double t = c * 1.0;
+                addTone (b, sr, t, 1.0, base - 12, 0.25f);                  // bass
+                addTone (b, sr, t, 1.0, base, 0.18f);
+                addTone (b, sr, t, 1.0, base + (minorChord ? 3 : 4), 0.18f);
+                addTone (b, sr, t, 1.0, base + 7, 0.18f);
+            }
+            const MusicalKey expected { tonic, mode == 1, 1.0f };
+            const auto k = detectKey (b, sr);
+            const bool ok = k == expected;
+            const bool rel = ! ok && keyShiftSemitones (k, expected) == 0;
+            correct += ok ? 1 : 0;
+            relative += rel ? 1 : 0;
+            if (! ok) std::cout << "  " << keyName (expected) << " detected as " << keyName (k) << (rel ? " (relative)" : "") << "\n";
+        }
+    std::cout << "key detection: " << correct << "/24 exact, " << relative << " relative-key confusions\n";
+
+    // shift arithmetic
+    int fails = 0;
+    auto expectShift = [&] (const char* a, const char* b, int want)
+    {
+        const int got = keyShiftSemitones (parseKey (a), parseKey (b));
+        if (got != want) { std::cout << "  shift " << a << " -> " << b << " = " << got << " (want " << want << ")\n"; ++fails; }
+    };
+    expectShift ("Am", "Cm", 3);
+    expectShift ("Am", "C", 0);
+    expectShift ("C", "G", -5);
+    expectShift ("F#m", "Ebm", -3);
+    expectShift ("Bb", "E", -6);
+    expectShift ("E", "Dm", 1);   // D min -> relative F maj, E -> F = +1
+    std::cout << "key shift arithmetic: " << (fails == 0 ? "ok" : "FAIL") << "\n";
+    return (correct >= 20 && fails == 0) ? 0 : 1;
+}
+
+/** Humanised drum hits -> auto-warp -> render -> hits must land on the grid. */
+static int quantizeTest()
+{
+    const double sr = 44100.0, bpm = 120.0, beat = 60.0 / bpm;
+    juce::Random rng (7);
+    juce::AudioBuffer<float> b (1, (int) (sr * 16.5));
+    b.clear();
+    std::vector<double> played;
+    for (int k = 1; k < 32; ++k)
+    {
+        const double t = k * beat + (rng.nextDouble() - 0.5) * 0.06;   // +-30 ms timing error
+        played.push_back (t);
+        const int p = (int) (t * sr);
+        for (int i = 0; i < 2000; ++i)
+            b.setSample (0, p + i, 0.8f * std::exp (-i / 300.0f) * std::sin (i * (0.05f + 0.1f * std::exp (-i / 200.0f))));
+    }
+
+    const auto a = analyseAudio (b, sr);
+    std::cout << "detected " << a.bpm << " BPM, " << a.transients.size() << " transients\n";
+    const auto markers = quantizeToGrid (a.transients, bpm, 0.0, b.getNumSamples() / sr, 1, 1.0);
+
+    RenderSettings rs;
+    rs.engine = EngineType::rubberBandR3;
+    rs.markers = markers;
+    juce::AudioBuffer<float> out;
+    renderOffline (b, sr, rs, out);
+    const auto res = analyseAudio (out, sr);
+
+    double maxErr = 0, sumBefore = 0, sumAfter = 0;
+    int matched = 0;
+    for (int k = 1; k < 32; ++k)
+    {
+        const double grid = k * beat;
+        sumBefore += std::abs (played[(size_t) k - 1] - grid);
+        double best = 1e9;
+        for (auto& t : res.transients)
+            if (std::abs (t.time - grid) < std::abs (best)) best = t.time - grid;
+        if (std::abs (best) < 0.1) { ++matched; maxErr = std::max (maxErr, std::abs (best)); sumAfter += std::abs (best); }
+    }
+    std::cout << "markers " << markers.size() << ", timing error before " << juce::String (1000.0 * sumBefore / 31, 1)
+              << " ms avg, after " << juce::String (1000.0 * sumAfter / std::max (1, matched), 1) << " ms avg (max "
+              << juce::String (1000.0 * maxErr, 1) << " ms), matched " << matched << "/31\n";
+    return (matched == 31 && maxErr < 0.012 && markers.size() >= 28) ? 0 : 1;
+}
+
+/** Project file round trip. */
+static int projectTest()
+{
+    const auto dir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("re100r_projecttest");
+    dir.createDirectory();
+    const auto audio = dir.getChildFile ("audio/loop.wav");
+    audio.create();
+    const auto projFile = dir.getChildFile ("song.re100r");
+
+    ProjectState a;
+    a.audioFile = audio;
+    a.engine = EngineType::signalsmith;
+    a.tempoPercent = 108.5; a.sourceBpm = 118.04; a.gridOffset = -0.0054;
+    a.pitch = 3.0; a.formant = -1.5; a.gainDb = -2.0; a.keepFormants = true;
+    a.markers = { { 1.0, 1.1 }, { 2.5, 2.4 }, { 7.25, 8.0 } };
+    a.loopOn = true; a.loopStart = 1.0; a.loopEnd = 4.0;
+    a.edit.trimStart = 0.5; a.edit.trimEnd = 12.0; a.edit.fadeIn = 0.05; a.edit.fadeOut = 1.0;
+    a.reversed = true; a.clickOn = true; a.clickVolumeDb = -6.0; a.snap = false; a.sourceKey = "C# min";
+    projFile.replaceWithText (a.toJson (projFile));
+
+    ProjectState b;
+    auto err = b.fromJson (projFile.loadFileAsString(), projFile);
+    bool ok = err.isEmpty() && b.audioFile == a.audioFile && b.engine == a.engine && b.tempoPercent == a.tempoPercent
+              && b.sourceBpm == a.sourceBpm && b.gridOffset == a.gridOffset && b.pitch == a.pitch && b.formant == a.formant
+              && b.gainDb == a.gainDb && b.keepFormants && b.markers == a.markers && b.loopOn && b.loopStart == 1.0
+              && b.loopEnd == 4.0 && b.edit == a.edit && b.reversed && b.clickOn && b.clickVolumeDb == -6.0 && ! b.snap
+              && b.sourceKey == a.sourceKey;
+    std::cout << "round trip: " << (ok ? "ok" : "FAIL " + err) << "\n";
+
+    // moved folder: the relative path must be found
+    const auto moved = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("re100r_projecttest_moved");
+    moved.deleteRecursively();
+    dir.moveFileTo (moved);
+    ProjectState c;
+    err = c.fromJson (moved.getChildFile ("song.re100r").loadFileAsString(), moved.getChildFile ("song.re100r"));
+    const bool relOk = err.isEmpty() && c.audioFile == moved.getChildFile ("audio/loop.wav");
+    std::cout << "relative audio path after moving the folder: " << (relOk ? "ok" : "FAIL") << "\n";
+    moved.deleteRecursively();
+
+    ProjectState d;
+    const bool badOk = d.fromJson ("{ not json", projFile).isNotEmpty();
+    std::cout << "invalid file rejected: " << (badOk ? "ok" : "FAIL") << "\n";
+    return ok && relOk && badOk ? 0 : 1;
+}
+
 /** Drives the real playback engine (as the audio device would) and checks transport behaviour. */
 struct FakeDevice final : juce::AudioIODevice
 {
@@ -236,6 +397,52 @@ static int engineTest()
         check (run (20) > 0.1f, "bypass plays");
         eng.setBypass (false);
         check (run (20) > 0.1f, "back from bypass");
+
+        // trim: playback must start at the trim start and stop at the trim end
+        eng.setLoop (false, 0.0, 0.0);
+        eng.pause();
+        EditRegion er;
+        er.trimStart = 2.5; er.trimEnd = 3.0; er.fadeIn = 0.05; er.fadeOut = 0.05;
+        eng.setEditRegion (er);
+        eng.seekToSource (0.0);
+        eng.play();
+        run (1);
+        check (eng.getSourcePosition() >= 2.5 && eng.getSourcePosition() < 2.6, "play starts at trim start");
+        eng.audioDeviceIOCallbackWithContext (nullptr, 0, out.getArrayOfWritePointers(), 2, 512, ctx);
+        run (100);
+        check (! eng.isPlaying() && std::abs (eng.getSourcePosition() - 3.0) < 0.02, "stops at trim end");
+        eng.setEditRegion ({});
+
+        // metronome on silence
+        if (et == 0)
+        {
+            juce::AudioBuffer<float> silent (1, (int) (sr * 4.0));
+            silent.clear();
+            eng.setSource (std::move (silent), sr);
+            WarpMap flat;
+            flat.setSourceLength (4.0);
+            eng.setWarpMap (flat);
+            eng.setSpeed (1.0);
+            eng.setGrid (120.0, 0.0);
+            eng.setMetronome (true, 0.0f);
+            eng.seekToSource (0.0);
+            eng.play();
+            int clicks = 0;
+            long long sampleIdx = 0, lastClick = -1000000;
+            juce::AudioBuffer<float> big (2, 512);
+            for (int b2 = 0; b2 < 94 * 2; ++b2)   // ~2 s
+            {
+                eng.audioDeviceIOCallbackWithContext (nullptr, 0, big.getArrayOfWritePointers(), 2, 512, ctx);
+                for (int i = 0; i < 512; ++i, ++sampleIdx)
+                    if (std::abs (big.getSample (0, i)) > 0.2f && sampleIdx - lastClick > (long long) (0.1 * sr))
+                    {
+                        ++clicks;
+                        lastClick = sampleIdx;
+                    }
+            }
+            check (clicks >= 3 && clicks <= 5, ("metronome clicks on the beat grid (" + juce::String (clicks) + " in 2 s)").toRawUTF8());
+            eng.setMetronome (false, 0.0f);
+        }
     }
     return failures;
 }
@@ -262,6 +469,10 @@ int main (int argc, char** argv)
         else if (a == "--formant")  s.params.formantSemitones = next().getFloatValue();
         else if (a == "--preserve") s.params.preserveFormants = true;
         else if (a == "--realtime") realtime = true;
+        else if (a == "--trim")     { const auto t = next(); s.edit.trimStart = t.upToFirstOccurrenceOf (":", false, false).getDoubleValue();
+                                      s.edit.trimEnd = t.fromFirstOccurrenceOf (":", false, false).getDoubleValue(); }
+        else if (a == "--fade")     { const auto t = next(); s.edit.fadeIn = t.upToFirstOccurrenceOf (":", false, false).getDoubleValue();
+                                      s.edit.fadeOut = t.fromFirstOccurrenceOf (":", false, false).getDoubleValue(); }
         else if (a == "--marker")
         {
             const auto m = next();
@@ -272,6 +483,47 @@ int main (int argc, char** argv)
 
     if (args[0] == "enginetest")
         return engineTest();
+    if (args[0] == "projecttest")
+        return projectTest();
+    if (args[0] == "keytest")
+        return keyTest();
+    if (args[0] == "quantizetest")
+        return quantizeTest();
+
+    if (args[0] == "batch")
+    {
+        // re100r-cli batch [--bpm 128] [--key Cm] [--engine pro] [--format wav24] [--out dir] files...
+        BatchSettings bs;
+        bs.matchTempo = false;
+        juce::StringArray files;
+        for (int i = 1; i < args.size(); ++i)
+        {
+            const auto& a = args[i];
+            auto next = [&] { return i + 1 < args.size() ? args[++i] : juce::String(); };
+            if (a == "--bpm") { bs.matchTempo = true; bs.targetBpm = next().getDoubleValue(); }
+            else if (a == "--key") bs.targetKey = parseKey (next());
+            else if (a == "--pitch") bs.extraPitch = next().getDoubleValue();
+            else if (a == "--engine") bs.engine = parseEngine (next());
+            else if (a == "--format") bs.format = parseExportFormat (next());
+            else if (a == "--out") bs.outputFolder = juce::File::getCurrentWorkingDirectory().getChildFile (next());
+            else if (a == "--normalise") bs.normalise = true;
+            else if (a == "--preserve") bs.preserveFormants = true;
+            else if (a == "--speed" || a == "--formant" || a == "--marker" || a == "--trim" || a == "--fade") ++i;
+            else if (! a.startsWith ("--")) files.add (a);
+        }
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        int fails = 0;
+        for (auto& f : files)
+        {
+            const auto r = processBatchFile (juce::File::getCurrentWorkingDirectory().getChildFile (f), bs, fm);
+            std::cout << f << ": " << (r.ok ? "ok" : "FAILED " + r.error) << "  bpm " << r.detectedBpm << "  key "
+                      << keyName (r.detectedKey) << "  speed " << r.speed << "  pitch " << r.pitch
+                      << (r.ok ? "  -> " + r.output.getFullPathName() : juce::String()) << "\n";
+            fails += r.ok ? 0 : 1;
+        }
+        return fails;
+    }
 
     if (args[0] == "synctest")
     {
@@ -298,7 +550,8 @@ int main (int argc, char** argv)
     {
         const auto r = analyseAudio (in, sr);
         std::cout << "duration " << in.getNumSamples() / sr << " s, " << r.transients.size()
-                  << " transients, bpm " << r.bpm << ", first beat " << r.firstBeat << "\n";
+                  << " transients, bpm " << r.bpm << ", first beat " << r.firstBeat
+                  << ", key " << keyName (r.key) << " (confidence " << r.key.confidence << ")\n";
         if (args.contains ("--list"))
             for (auto& t : r.transients) std::cout << "  " << t.time << "  " << t.strength << "\n";
         return 0;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(RE100R VERSION 0.1.0 LANGUAGES C CXX)
+project(RE100R VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,7 +62,10 @@ set(RE100R_DSP_SOURCES
     Source/dsp/WarpMap.cpp
     Source/dsp/StretchEngines.cpp
     Source/dsp/OfflineRenderer.cpp
-    Source/dsp/Analysis.cpp)
+    Source/dsp/Analysis.cpp
+    Source/dsp/KeyDetection.cpp
+    Source/dsp/AudioFileIO.cpp
+    Source/dsp/Batch.cpp)
 
 function(re100r_common_setup target)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
@@ -91,12 +94,14 @@ target_sources(RE100R PRIVATE
     ${RE100R_DSP_SOURCES}
     Source/Main.cpp
     Source/MainComponent.cpp
+    Source/Project.cpp
     Source/audio/AudioEngine.cpp
     Source/ui/Theme.cpp
     Source/ui/WarpView.cpp
     Source/ui/SpectrumView.cpp
     Source/ui/LevelMeter.cpp
-    Source/ui/Controls.cpp)
+    Source/ui/Controls.cpp
+    Source/ui/BatchWindow.cpp)
 
 juce_add_binary_data(RE100R_BinaryData SOURCES
     Resources/fonts/Inter-Medium.otf
@@ -117,7 +122,7 @@ endif()
 # ---------------------------------------------------------------- CLI test renderer
 if(RE100R_BUILD_CLI)
     juce_add_console_app(re100r_cli PRODUCT_NAME "re100r-cli")
-    target_sources(re100r_cli PRIVATE tools/cli.cpp Source/audio/AudioEngine.cpp ${RE100R_DSP_SOURCES})
+    target_sources(re100r_cli PRIVATE tools/cli.cpp Source/audio/AudioEngine.cpp Source/Project.cpp ${RE100R_DSP_SOURCES})
     re100r_common_setup(re100r_cli)
     target_link_libraries(re100r_cli PRIVATE juce::juce_audio_formats juce::juce_audio_devices juce::juce_events juce::juce_dsp
         juce::juce_recommended_config_flags)

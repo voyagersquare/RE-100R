@@ -249,7 +249,53 @@ AnalysisResult analyseAudio (const juce::AudioBuffer<float>& buffer, double sr)
         }
     }
 
+    r.key = detectKey (buffer, sr);
     return r;
+}
+
+//==============================================================================
+std::vector<WarpMarker> quantizeToGrid (const std::vector<Transient>& transients, double bpm, double gridOffset,
+                                        double sourceLength, int subdivisions, double strength, float minStrength)
+{
+    std::vector<WarpMarker> out;
+    if (bpm <= 0.0 || sourceLength <= 0.0 || subdivisions <= 0)
+        return out;
+
+    const double step = 60.0 / bpm / subdivisions;
+    const double tolerance = step * 0.45;
+    strength = juce::jlimit (0.0, 1.0, strength);
+
+    // assign each candidate transient to its nearest grid line, keep the best per line
+    struct Pick { double t = 0, grid = 0, score = -1; };
+    std::vector<Pick> picks;
+    for (const auto& tr : transients)
+    {
+        if (tr.strength < minStrength || tr.time <= WarpMap::minSegment || tr.time >= sourceLength - WarpMap::minSegment)
+            continue;
+        const double k = std::round ((tr.time - gridOffset) / step);
+        const double grid = gridOffset + k * step;
+        const double dist = std::abs (tr.time - grid);
+        if (dist > tolerance) continue;
+        const double score = tr.strength * (1.0 - 0.5 * dist / tolerance);
+
+        if (! picks.empty() && std::abs (picks.back().grid - grid) < step * 0.5)
+        {
+            if (score > picks.back().score) picks.back() = { tr.time, grid, score };
+        }
+        else
+            picks.push_back ({ tr.time, grid, score });
+    }
+
+    for (const auto& p : picks)
+    {
+        const double warped = p.t + strength * (p.grid - p.t);
+        const double prevS = out.empty() ? 0.0 : out.back().src;
+        const double prevW = out.empty() ? 0.0 : out.back().warped;
+        if (warped <= prevW + WarpMap::minSegment || p.t <= prevS + WarpMap::minSegment || warped <= WarpMap::minSegment)
+            continue;
+        out.push_back ({ p.t, warped });
+    }
+    return out;
 }
 
 //==============================================================================

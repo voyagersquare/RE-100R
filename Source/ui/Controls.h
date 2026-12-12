@@ -50,6 +50,30 @@ private:
     juce::Label value;
 };
 
+/** Caption + clickable pill that opens a menu (used for the musical key). */
+class ClickBox final : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit ClickBox (const juce::String& caption, const juce::String& tooltip = {});
+
+    void setText (const juce::String& t)          { text = t; repaint(); }
+    void setHighlighted (bool h)                  { highlighted = h; repaint(); }
+    juce::Rectangle<int> getPillBounds() const    { return getLocalBounds().withTrimmedTop (16).removeFromBottom (20); }
+    std::function<void()> onClick;
+
+    void paint (juce::Graphics&) override;
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit (const juce::MouseEvent&) override  { repaint(); }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (onClick && getLocalBounds().contains (e.getPosition())) onClick();
+    }
+
+private:
+    juce::String caption, text;
+    bool highlighted = false;
+};
+
 /** Small "● LABEL" pill toggle (like AUTO in the mock-up). */
 class PillToggle final : public juce::Button
 {

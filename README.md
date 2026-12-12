@@ -30,9 +30,35 @@ rasteže click-track s jakim warpom i mjeri odstupanje klikova od markera – pr
 za sve engineove. Export koristi potpuno isti put kao reprodukcija, pa datoteka zvuči identično
 onome što ste čuli.
 
-## Funkcije (verzija 0.1)
+## Novo u verziji 0.2
 
-* Otvaranje WAV, AIFF, FLAC, MP3 i OGG datoteka (gumb **Open**, Ctrl+O ili drag & drop u prozor)
+* **Spremanje projekta** (`.re100r`): markeri, tempo, BPM i grid, pitch, formant, engine, loop, trim, fade,
+  reverse i metronom. **File → Save project** (Ctrl+S) / **Save project as...** (Ctrl+Shift+S), otvaranje
+  preko **File → Open** ili drag & drop. Projekt pamti i relativnu putanju do audio datoteke, pa radi i kad
+  se cijela mapa premjesti; ako audio nedostaje, program ponudi da ga pronađete. Program upozori na
+  nespremljene promjene prije zatvaranja ili otvaranja druge datoteke. **File → Recent** = zadnji projekti.
+* **Auto-Warp** (tipka **Q**): jednim klikom poravna sve udarce na beat grid ("kvantiziranje" bubnjeva).
+  Grid 1/4, 1/8 ili 1/16 i jačina 25–100 % (manje od 100 % zadržava dio "groovea"). Poništava se s Ctrl+Z.
+  Izbornik **Grid**: postavljanje prve dobe (takt 1) na playhead, pola / dvostruki tempo.
+* **Batch obrada** (**File → Batch processing...**, Ctrl+B, ili povucite više datoteka odjednom u prozor):
+  više datoteka ili cijela mapa odjednom na isti tempo (uz "smart" half/double time) i isti tonalitet,
+  dodatni pitch, engine, format i izlazna mapa. Svaka datoteka se analizira (BPM + tonalitet), a ime
+  izlazne datoteke dobije sufiks npr. `_128bpm_Cm`.
+* **Detekcija tonaliteta i transpozicija**: polje **KEY** u zaglavlju prikazuje detektirani tonalitet i
+  tonalitet nakon pitch shifta (npr. `Am → Cm`). Klik → **Transpose to** → odabrani tonalitet; PITCH se
+  postavi na najmanji potreban pomak (A-mol → C-mol = +3). Dur ↔ mol koristi paralelni (relativni)
+  tonalitet, jer pitch shift ne mijenja mod. Ako detekcija pogriješi: **Source key is...**
+* **Metronom / click** (**CLICK**, tipka **C**) svira na beat gridu s naglaskom na prvoj dobi, s
+  vlastitom glasnoćom – za provjeru warpa. Ne ulazi u export.
+* **Reverse** cijelog zapisa (reprodukcija i export); markeri, trim, fade i loop se zrcale.
+* **Trim i fade in/out**: žute zastavice na dnu waveforma = početak / kraj, mali kvadratići na vrhu =
+  duljina fade ina i fade outa (sinusna krivulja). Dvoklik na ručku je resetira. Izbornici **Trim**
+  (trim na loop regiju, na playhead) i **Fades** (gotove duljine 5 ms – 5 s). Reprodukcija i export
+  poštuju trim i fade.
+
+## Funkcije
+
+* Otvaranje WAV, AIFF, FLAC, MP3 i OGG datoteka (**File → Open**, Ctrl+O ili drag & drop u prozor)
 * **TEMPO** 25 %–400 % i **SOURCE / TARGET BPM** (automatska detekcija BPM-a i beat grida)
 * **PITCH** ±24 polutona, **FORMANT** ±12 polutona, **KEEP** = očuvanje formanata (prirodniji vokali)
 * **Warp markeri**
@@ -56,7 +82,11 @@ onome što ste čuli.
 | Space | play / pause |
 | Enter | stop i povratak |
 | L / B | loop / bypass |
+| C | metronom (click) |
+| Q | Auto-Warp (kvantiziranje na grid) |
 | Ctrl+O / Ctrl+E | open / export |
+| Ctrl+S / Ctrl+Shift+S | spremi projekt / spremi kao |
+| Ctrl+B | batch obrada |
 | Ctrl+Z / Ctrl+Y | undo / redo |
 | kotačić miša | zoom, Shift+kotačić = scroll |
 | 0 / + / - | zoom na cijeli zapis / zoom in / zoom out |
@@ -68,7 +98,7 @@ Gotov program se nalazi na stranici **Actions → zadnji "Build" run → Artifac
 `RE-100R-Warp-windows-x64`**. Unutra je `RE-100R Warp.exe` – jedna datoteka, ne treba instalacija
 ni Visual C++ redistributable.
 
-Kad se napravi git tag oblika `v0.1.0`, isti build automatski objavi i GitHub Release sa zip datotekom.
+Kad se napravi git tag oblika `v0.2.0`, isti build automatski objavi i GitHub Release sa zip datotekom.
 
 ## Build na vlastitom računalu (Windows)
 
@@ -94,10 +124,14 @@ libxcursor-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev`.
 Source/
   dsp/WarpMap          warp markeri i preslikavanje izvor <-> izlaz
   dsp/StretchEngines   Rubber Band R3/R2 i Signalsmith engine (streaming, warp-točni)
-  dsp/OfflineRenderer  export
-  dsp/Analysis         detekcija tranzijenata, BPM, peak cache za waveform
+  dsp/OfflineRenderer  export (trim, fade, normalizacija)
+  dsp/Analysis         detekcija tranzijenata, BPM, Auto-Warp kvantizacija, peak cache za waveform
+  dsp/KeyDetection     detekcija tonaliteta (kromagram + Krumhansl-Kessler profili), transpozicija
+  dsp/Batch            batch obrada jedne datoteke (analiza -> stretch/shift -> zapis)
+  dsp/AudioFileIO      čitanje i atomarno zapisivanje audio datoteka
+  Project              .re100r projekt (JSON)
   audio/AudioEngine    audio uređaj, transport, metri, lock-free predaja stanja audio threadu
-  ui/                  tema, warp editor, analizator, metri, kontrole
+  ui/                  tema, warp editor (markeri, trim, fade), analizator, metri, kontrole, batch prozor
   MainComponent        glavni prozor
 tools/cli.cpp          komandna linija za render i testove (re100r-cli)
 ```
@@ -111,6 +145,14 @@ re100r-cli render ulaz.wav izlaz.wav --engine pro --speed 1.25 --pitch -2 --mark
 ```bash
 re100r-cli analyse ulaz.wav
 ```
+
+```bash
+re100r-cli batch --bpm 128 --key Cm --format wav24 --out obradeno *.wav
+```
+
+Testovi (pokreću se i na GitHub Actions): `synctest` (točnost warpa svih engineova), `enginetest`
+(transport, loop, trim, metronom), `keytest` (tonalitet u svih 24 tonaliteta), `quantizetest`
+(Auto-Warp na "ljudski" odsviranim udarcima), `projecttest` (spremanje / otvaranje projekta).
 
 ```bash
 re100r-cli synctest
