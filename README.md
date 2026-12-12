@@ -72,10 +72,10 @@ Kad se napravi git tag oblika `v0.1.0`, isti build automatski objavi i GitHub Re
 
 ## Build na vlastitom računalu (Windows)
 
-Potrebno: Visual Studio 2022 (workload "Desktop development with C++"), CMake ≥ 3.24, Git.
+Potrebno: Visual Studio 2022 ili noviji (workload "Desktop development with C++"), CMake ≥ 3.24, Git.
 
 ```bash
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -A x64
 ```
 
 ```bash

@@ -208,6 +208,22 @@ MainComponent::MainComponent()
     addAndMakeVisible (spectrum);
     addAndMakeVisible (meter);
 
+    // shortcuts (Space, L, B...) must reach this component, never a focused button
+    std::function<void (juce::Component&)> noFocus = [&] (juce::Component& c)
+    {
+        for (auto* child : c.getChildren())
+        {
+            if (dynamic_cast<juce::Button*> (child) != nullptr || dynamic_cast<juce::ComboBox*> (child) != nullptr
+                || dynamic_cast<juce::Slider*> (child) != nullptr)
+            {
+                child->setWantsKeyboardFocus (false);
+                child->setMouseClickGrabsKeyboardFocus (false);
+            }
+            noFocus (*child);
+        }
+    };
+    noFocus (*this);
+
     updateBpmBoxes();
     updateUndoButtons();
     setWantsKeyboardFocus (true);
@@ -386,6 +402,9 @@ void MainComponent::resized()
 //==============================================================================
 void MainComponent::timerCallback()
 {
+    if (auto* peer = getPeer(); peer != nullptr && peer->isFocused() && ! hasKeyboardFocus (true))
+        grabKeyboardFocus();
+
     warpView.setPlayhead (engine.getSourcePosition(), engine.isPlaying());
     playButton.setIcon (engine.isPlaying() ? IconButton::Icon::pause : IconButton::Icon::play);
 
