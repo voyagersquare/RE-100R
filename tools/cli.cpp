@@ -636,6 +636,64 @@ static int hostSyncTest()
                   << (silentBefore ? "" : ", sound before the start!") << "\n";
         failures += ok ? 0 : 1;
     }
+    // "start on DAW play": the DAW starts at bar 52 beat 4 (ppq 207) -> the audio's bar 1 on the next bar
+    // line (ppq 208); after a stop the playhead returns, and a new start at 1.1.1 plays from the top again;
+    // with Loop on (no region) the whole audio repeats
+    {
+        AudioEngine eng (false);
+        eng.prepare (sr, block);
+        auto copy = src;
+        eng.setSource (std::move (copy), sr);
+        eng.setGrid (srcBpm, offset);
+        WarpMap wm;
+        wm.setSourceLength (10.0);
+        eng.setWarpMap (wm);
+        const double bpm = 125.0;
+
+        auto play = [&] (double startPpq, double seconds, double expectFirstBeatPpq, const char* what)
+        {
+            std::vector<float> out;
+            juce::AudioBuffer<float> buf (2, block);
+            double ppq = startPpq;
+            for (int b = 0; b < (int) (seconds * sr / block); ++b)
+            {
+                AudioEngine::HostSync hs;
+                hs.ppq = ppq; hs.bpm = bpm; hs.barPpq = 4.0; hs.startOnPlay = true;
+                eng.process (buf.getArrayOfWritePointers(), 2, block, &hs);
+                for (int i = 0; i < block; ++i) out.push_back (buf.getSample (0, i));
+                ppq += block / sr * bpm / 60.0;
+            }
+            // stop: one block without the host
+            juce::AudioBuffer<float> buf2 (2, block);
+            eng.process (buf2.getArrayOfWritePointers(), 2, block, nullptr);
+
+            const auto got = onsets (out);
+            int onBeat = 0;
+            for (double t : got)
+            {
+                const double q = startPpq + t * bpm / 60.0;
+                if (std::abs (q - std::round (q)) * 60.0 / bpm < 0.010) ++onBeat;
+            }
+            const double first = got.empty() ? -1.0 : startPpq + got.front() * bpm / 60.0;
+            const bool ok = got.size() >= 6 && onBeat == (int) got.size() && std::abs (first - expectFirstBeatPpq) < 0.05;
+            std::cout << (ok ? "  ok    " : "  FAIL  ") << what << ": first click at DAW beat " << juce::String (first, 2)
+                      << ", " << onBeat << "/" << (int) got.size() << " on beats\n";
+            failures += ok ? 0 : 1;
+            return got.size();
+        };
+
+        play (207.0, 5.0, 208.0, "start on DAW play at 52.4.1 -> audio bar 1 on bar 53");
+        const bool back = std::abs (eng.getSourcePosition() - 0.0) < 0.01;
+        std::cout << (back ? "  ok    " : "  FAIL  ") << "DAW stop: playhead back at the start (" << eng.getSourcePosition() << ")\n";
+        failures += back ? 0 : 1;
+        play (3.5, 4.0, 4.0, "start again at 1.4.3 -> from the top on bar 2");
+
+        eng.setLoop (true, 0.0, 0.0);
+        eng.seekToSource (8.0);   // near the end: the loop must wrap to the start, still on the beat
+        const auto n = play (400.0, 6.0, 401.0, "Loop on (whole audio), starting near the end");
+        (void) n;
+    }
+
     std::cout << (failures == 0 ? "host sync: ok\n" : "host sync: FAILED\n");
     return failures == 0 ? 0 : 1;
 }

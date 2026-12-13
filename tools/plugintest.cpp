@@ -158,6 +158,7 @@ int main (int argc, char** argv)
     st.gridOffset = offset;
     st.hostSync = true;
     st.startBar = 2;
+    st.startOnPlay = false;
     setSession (*plugin, st.toJson ({}));
     pump (2500);
 
@@ -243,6 +244,26 @@ int main (int argc, char** argv)
         std::vector<float> out; std::vector<double> q;
         render (4.0, out, q);
         checkBeats (out, q, "DAW relocate to beat 9 at 90 BPM", 5);
+    }
+
+    // ---- "Start: on DAW play" (the default): the DAW at 52.4.1 -> the audio's bar 1 on bar 53, then back
+    {
+        tr.playing = false;
+        std::vector<float> o0; std::vector<double> q0;
+        render (0.2, o0, q0);                       // DAW stopped
+        st.startOnPlay = true;
+        setSession (*plugin, st.toJson ({}));
+        pump (2500);
+        tr.bpm = 125.0; tr.ppq = 207.0; tr.playing = true;
+        std::vector<float> out; std::vector<double> q;
+        render (5.0, out, q);
+        const auto got = onsets (out, sr);
+        const double first = got.empty() ? -1.0 : q[(size_t) (got.front() * sr)];
+        check (std::abs (first - 208.0) < 0.05, "start on DAW play at 52.4.1: first click on bar 53 (DAW beat " + juce::String (first, 2) + ")");
+        checkBeats (out, q, "start on DAW play: clicks on DAW beats");
+        tr.playing = false;
+        std::vector<float> o2; std::vector<double> q2;
+        render (0.2, o2, q2);
     }
 
     // ---- automation: pitch parameter -> session

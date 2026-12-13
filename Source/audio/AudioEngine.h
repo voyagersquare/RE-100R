@@ -104,7 +104,11 @@ public:
     {
         double ppq = 0.0;          // host position (quarter notes) at the first sample of the block
         double bpm = 120.0;        // host tempo
-        double startPpq = 0.0;     // where bar 1 of the audio sits on the host timeline
+        double startPpq = 0.0;     // where bar 1 of the audio sits on the host timeline (startOnPlay == false)
+        double barPpq = 4.0;       // quarter notes per bar (time signature)
+        /** true: when the host starts, the audio starts from the plugin's playhead, its bar on the host's
+            bar (the next bar line if the host starts in the middle of a bar); startPpq is ignored. */
+        bool startOnPlay = false;
     };
     void setHostSyncEnabled (bool e) noexcept               { hostSyncEnabled.store (e); }
     bool isHostSyncEnabled() const noexcept                 { return hostSyncEnabled.load(); }
@@ -112,6 +116,8 @@ public:
     bool isHostDriven() const noexcept                      { return hostPlaying.load(); }
     void setHostTempo (double bpm) noexcept                 { hostBpm.store (bpm); }
     void setHostStartBar (int bar) noexcept                 { hostStartBar.store (std::max (1, bar)); }
+    void setHostStartOnPlay (bool b) noexcept               { hostStartOnPlay.store (b); }
+    bool getHostStartOnPlay() const noexcept                { return hostStartOnPlay.load(); }
     int getHostStartBar() const noexcept                    { return hostStartBar.load(); }
     double getHostTempo() const noexcept                    { return hostBpm.load(); }
     double getSourceBpm() const noexcept                    { return gridBpm.load(); }
@@ -172,12 +178,14 @@ private:
     std::atomic<bool>   hostSyncEnabled { true }, hostPlaying { false };
     std::atomic<double> hostBpm { 0.0 };
     std::atomic<int>    hostStartBar { 1 };
+    std::atomic<bool>   hostStartOnPlay { true };
     const bool usesDevice;
 
     // ---- audio thread
     int64_t outPos = 0;
     bool wasBypassed = false;
     bool wasHostDriven = false;
+    double hostAnchorPpq = 0.0, hostPlayStartSrc = 0.0;
     int clickLeft = 0;
     double clickPhase = 0.0, clickInc = 0.0, clickEnv = 0.0, clickDecay = 0.0;
     juce::AudioBuffer<float> renderBuffer;

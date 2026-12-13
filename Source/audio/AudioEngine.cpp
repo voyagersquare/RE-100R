@@ -256,8 +256,11 @@ void AudioEngine::process (float* const* outputs, int numOut, int numSamples, co
     const bool synced = host != nullptr && srcBpm > 0.0 && host->bpm > 0.0;
     if (! synced && wasHostDriven)
     {
+        // the host stopped: back to where its playback started (like a DAW's start marker)
         wasHostDriven = false;
         hostPlaying.store (false);
+        sourcePosition.store (hostPlayStartSrc);
+        pendingSeek.store (hostPlayStartSrc);
     }
 
     // ---- pick up warp map / tempo changes, keeping the current source position
@@ -304,11 +307,26 @@ void AudioEngine::process (float* const* outputs, int numOut, int numSamples, co
         g.startOut = (int64_t) std::llround (map.outSampleForSource (t0 * rate));
         g.endOut = trimEnd.load() < 0.0 ? (int64_t) std::llround (map.totalOutputSamples())
                                         : (int64_t) std::llround (map.outSampleForSource (trimEnd.load() * rate));
-        g.loop = loopEnabled.load() && loopEnd.load() > loopStart.load() + 0.01;
-        g.loopStartOut = g.loop ? std::max (g.startOut, (int64_t) std::llround (map.outSampleForSource (loopStart.load() * rate)))
+        // loop on without a region = the whole (trimmed) audio loops
+        g.loop = loopEnabled.load();
+        const bool region = g.loop && loopEnd.load() > loopStart.load() + 0.01;
+        g.loopStartOut = region ? std::max (g.startOut, (int64_t) std::llround (map.outSampleForSource (loopStart.load() * rate)))
                                 : g.startOut;
-        g.boundary = g.loop ? std::min (g.endOut, (int64_t) std::llround (map.outSampleForSource (loopEnd.load() * rate)))
+        g.boundary = region ? std::min (g.endOut, (int64_t) std::llround (map.outSampleForSource (loopEnd.load() * rate)))
                             : g.endOut;
+        if (g.loop && ! region && synced && host->barPpq > 0.0)
+        {
+            // with the DAW, the whole audio loops as whole bars from bar 1, so every pass stays on the DAW's grid
+            const double beatOut = map.outSampleForWarped (60.0 / srcBpm);
+            double from = map.outSampleForWarped (gridOffset.load());
+            while (from < (double) g.startOut) from += beatOut * host->barPpq;
+            const double bars = std::floor (((double) g.endOut - from) / (beatOut * host->barPpq) + 0.02);
+            if (bars >= 1.0)
+            {
+                g.loopStartOut = (int64_t) std::llround (from);
+                g.boundary = (int64_t) std::llround (from + bars * host->barPpq * beatOut);
+            }
+        }
         return g;
     };
 
@@ -316,7 +334,27 @@ void AudioEngine::process (float* const* outputs, int numOut, int numSamples, co
     if (synced)
     {
         // the host position decides where we are; a local seek is ignored while the host plays
-        const double warped = gridOffset.load() + (host->ppq - host->startPpq) * 60.0 / srcBpm;
+        if (! wasHostDriven)
+        {
+            double startSrc = seek >= 0.0 ? seek : sourcePosition.load();
+            const double srcLen = (double) playback.getNumSamples() / rate;
+            const double endSrc = trimEnd.load() < 0.0 ? srcLen : std::min (srcLen, trimEnd.load());
+            if (startSrc >= endSrc - 0.05 || startSrc < trimStart.load())
+                startSrc = trimStart.load();     // the playhead sat at the end: start from the beginning
+            hostPlayStartSrc = startSrc;
+            if (host->startOnPlay && host->barPpq > 0.0)
+            {
+                // the bar of the audio under the plugin's playhead goes on the host's bar line
+                const double w = map.outSampleForSource (startSrc * rate) / rate * map.speed;
+                const double audioBeats = (w - gridOffset.load()) * srcBpm / 60.0;
+                const double audioBar = std::max (0.0, std::floor (audioBeats / host->barPpq + 1.0e-6));   // a pickup before bar 1 is skipped
+                const double b = host->ppq / host->barPpq;
+                const double hostBar = std::abs (b - std::round (b)) < 0.02 ? std::round (b) : std::ceil (b);
+                hostAnchorPpq = (hostBar - audioBar) * host->barPpq;
+            }
+        }
+        const double startPpq = host->startOnPlay ? hostAnchorPpq : host->startPpq;
+        const double warped = gridOffset.load() + (host->ppq - startPpq) * 60.0 / srcBpm;
         double desired = map.outSampleForWarped (warped);
         const auto g = regionFor();
         if (g.loop && g.boundary > g.loopStartOut && desired >= (double) g.loopStartOut)

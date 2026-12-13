@@ -32,7 +32,8 @@ struct ProjectState
     bool   snap = true;
     juce::String sourceKey;    // empty = use the detected key
     bool   hostSync = true;    // VST3: follow the DAW's tempo and position
-    int    startBar = 1;       // VST3: DAW bar where the audio's bar 1 sits
+    int    startBar = 1;       // VST3: DAW bar where the audio's bar 1 sits (startOnPlay == false)
+    bool   startOnPlay = true; // VST3: start from the plugin's playhead whenever the DAW starts
 
     juce::String toJson (const juce::File& projectFile) const;
     /** Returns an error message, or empty on success. Resolves the audio file relative to the project. */

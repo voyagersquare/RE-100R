@@ -113,6 +113,7 @@ private:
     // plugin
     void showPluginMenu();
     void askStartBar();
+    void showStartMenu();
     void setHostSync (bool);
     void updateSyncControls();
     void pluginTimer();
@@ -147,6 +148,7 @@ private:
     std::unique_ptr<BatchWindow> batchWindow;
     bool hostSync = true;
     int startBar = 1;
+    bool startOnPlay = true;
     std::optional<ProjectState> stateBeingLoaded;
     juce::String lastStateJson, restoredJson;
     double lastParam[3] { 1.0e9, 1.0e9, 1.0e9 };

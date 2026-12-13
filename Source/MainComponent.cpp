@@ -278,8 +278,9 @@ MainComponent::MainComponent (PluginBridge* pluginBridge)
         addAndMakeVisible (startBarButton);
         syncToggle.setTooltip ("Follow the DAW: tempo = DAW tempo, playback runs with the DAW transport (play, stop, jumps, loops)");
         syncToggle.onClick = [this] { setHostSync (syncToggle.getToggleState()); setDirty (true); };
-        startBarButton.setTooltip ("DAW bar where bar 1 (the downbeat) of the audio sits");
-        startBarButton.onClick = [this] { askStartBar(); };
+        startBarButton.setTooltip ("Where the audio starts in the DAW: whenever the DAW starts (from the plugin's playhead), "
+                                   "or at a fixed DAW bar (arrangement)");
+        startBarButton.onClick = [this] { showStartMenu(); };
         settingsButton.setButtonText ("Plugin");
         settingsButton.onClick = [this] { showPluginMenu(); };
         setHostSync (true);
@@ -549,7 +550,7 @@ void MainComponent::resized()
         {
             ssep();
             put (syncToggle, 92);
-            put (startBarButton, 92);
+            put (startBarButton, 128);
         }
         stripInfoArea = s.withTrimmedLeft (12);
     }
@@ -911,6 +912,7 @@ void MainComponent::applyProjectState (const ProjectState& st)
     if (plugin != nullptr)
     {
         startBar = st.startBar;
+        startOnPlay = st.startOnPlay;
         setHostSync (st.hostSync);
     }
     engine.seekToSource (edit.trimStart);
@@ -941,6 +943,7 @@ ProjectState MainComponent::captureProjectState() const
     st.sourceKey = keyOverride.isValid() ? keyName (keyOverride) : juce::String();
     st.hostSync = hostSync;
     st.startBar = startBar;
+    st.startOnPlay = startOnPlay;
     return st;
 }
 
@@ -1610,6 +1613,7 @@ void MainComponent::restoreStateJson (const juce::String& json)
     lastStateJson = json;
     if (! engine.hasSource()) restoredJson = json;
     startBar = st.startBar;
+    startOnPlay = st.startOnPlay;
     setHostSync (st.hostSync);
     projectFile = juce::File();
     openProjectState (st, {});
@@ -1620,6 +1624,7 @@ void MainComponent::setHostSync (bool on)
     hostSync = on;
     engine.setHostSyncEnabled (on);
     engine.setHostStartBar (startBar);
+    engine.setHostStartOnPlay (startOnPlay);
     updateSyncControls();
 }
 
@@ -1628,7 +1633,7 @@ void MainComponent::updateSyncControls()
     if (plugin == nullptr)
         return;
     syncToggle.setToggleState (hostSync, juce::dontSendNotification);
-    startBarButton.setButtonText ("Start: bar " + juce::String (startBar));
+    startBarButton.setButtonText (startOnPlay ? juce::String ("Start: on DAW play") : "Start: DAW bar " + juce::String (startBar));
     startBarButton.setEnabled (hostSync);
     // with DAW sync the tempo comes from the DAW
     tempoKnob.setEnabled (! hostSync);
@@ -1649,10 +1654,25 @@ void MainComponent::askStartBar()
         if (bar >= 1 && bar <= 9999)
         {
             safe->startBar = bar;
+            safe->startOnPlay = false;
             safe->setHostSync (safe->hostSync);
             safe->setDirty (true);
         }
     }), true);
+}
+
+void MainComponent::showStartMenu()
+{
+    juce::PopupMenu m;
+    m.addItem (1, "On DAW play - from the plugin's playhead, on the DAW's bar line", true, startOnPlay);
+    m.addItem (2, "At a fixed DAW bar (" + juce::String (startBar) + ")...", true, ! startOnPlay);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&startBarButton),
+                     [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+                     {
+                         if (safe == nullptr || r == 0) return;
+                         if (r == 1) { safe->startOnPlay = true; safe->setHostSync (safe->hostSync); safe->setDirty (true); }
+                         if (r == 2) safe->askStartBar();
+                     });
 }
 
 void MainComponent::showPluginMenu()
@@ -1660,7 +1680,8 @@ void MainComponent::showPluginMenu()
     juce::PopupMenu m;
     m.addSectionHeader ("RE-100R VST3");
     m.addItem (1, "DAW sync (tempo + transport)", true, hostSync);
-    m.addItem (2, "Start at bar " + juce::String (startBar) + "...", hostSync);
+    m.addItem (4, "Start whenever the DAW starts (from the plugin's playhead)", hostSync, startOnPlay);
+    m.addItem (2, "Start at a fixed DAW bar (" + juce::String (startBar) + ")...", hostSync, ! startOnPlay);
     m.addSeparator();
     m.addItem (3, "How DAW sync works...");
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&settingsButton),
@@ -1669,14 +1690,20 @@ void MainComponent::showPluginMenu()
                          if (safe == nullptr) return;
                          if (r == 1) { safe->setHostSync (! safe->hostSync); safe->setDirty (true); }
                          if (r == 2) safe->askStartBar();
+                         if (r == 4) { safe->startOnPlay = true; safe->setHostSync (safe->hostSync); safe->setDirty (true); }
                          if (r == 3)
                              juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "DAW sync",
                                  "With DAW SYNC on, RE-100R plays with the DAW: press play in the DAW and the audio plays "
                                  "in time, at the DAW tempo (tempo changes and automation included), from the DAW position. "
                                  "Jumps and DAW loops are followed sample-accurately.\n\n"
-                                 "Bar 1 of the audio (the downbeat of the beat grid, see Grid) is placed at the DAW bar set "
-                                 "with Start. Warp markers, loop, trim, fades, reverse, pitch and formant work as in the "
-                                 "application.\n\nWhile the DAW is stopped, Play in the plugin previews the audio on its own.\n\n"
+                                 "Start: on DAW play (default) - whenever the DAW starts, the audio starts from the plugin's "
+                                 "playhead (click in the waveform to choose), on the DAW's bar line (the next one if the DAW "
+                                 "starts in the middle of a bar). When the DAW stops, the playhead goes back there.\n"
+                                 "Start: DAW bar N - bar 1 of the audio (the downbeat of the beat grid, see Grid) always sits "
+                                 "at DAW bar N, like a clip in the arrangement.\n\n"
+                                 "Turn Loop on to repeat the whole audio (or the loop region) while the DAW plays. "
+                                 "Warp markers, trim, fades, reverse, pitch and formant work as in the application.\n\n"
+                                 "While the DAW is stopped, Play in the plugin previews the audio on its own.\n\n"
                                  "The session (audio file path, markers, settings) is saved in the DAW project; keep the audio "
                                  "file where it is, or RE-100R asks you to locate it.\n\n"
                                  "Pitch, formant and output gain can be automated in the DAW.");

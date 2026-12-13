@@ -48,6 +48,7 @@ juce::String ProjectState::toJson (const juce::File& projectFile) const
     auto* plug = new juce::DynamicObject();
     plug->setProperty ("hostSync", hostSync);
     plug->setProperty ("startBar", startBar);
+    plug->setProperty ("startOnPlay", startOnPlay);
     root->setProperty ("plugin", juce::var (plug));
 
     return juce::JSON::toString (juce::var (root));
@@ -104,6 +105,7 @@ juce::String ProjectState::fromJson (const juce::String& json, const juce::File&
     const auto plug = v.getProperty ("plugin", juce::var());
     hostSync = (bool) plug.getProperty ("hostSync", true);
     startBar = juce::jlimit (1, 9999, (int) plug.getProperty ("startBar", 1));
+    startOnPlay = (bool) plug.getProperty ("startOnPlay", true);
     return {};
 }
 

@@ -141,6 +141,8 @@ void PluginProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         engine->pause();          // the DAW takes over from a preview in the plugin
     hostWasPlaying = sync;
     hs.startPpq = (engine->getHostStartBar() - 1) * barPpq;
+    hs.barPpq = barPpq;
+    hs.startOnPlay = engine->getHostStartOnPlay();
 
     float* ptrs[8] {};
     auto run = [&] (int offset, int len, const AudioEngine::HostSync* h)

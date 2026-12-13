@@ -38,7 +38,14 @@ metronom, export, batch), a reprodukcija je **sinkronizirana s DAW-om**:
 
 * **DAW SYNC** (uključen po defaultu): tempo = tempo DAW-a (uključujući promjene i automatizaciju
   tempa), a pozicija prati transport DAW-a – play, stop, skok na drugo mjesto i DAW loop, točno na
-  uzorak. Takt 1 audio zapisa (prva doba, vidi **Grid**) stoji na taktu DAW-a zadanom s **Start: bar N**.
+  uzorak.
+* **Start: on DAW play** (default): kad DAW krene, audio kreće od playheada u pluginu (klik u waveform
+  bira mjesto), poravnat na takt DAW-a – ako DAW krene usred takta, audio krene na sljedećem taktu.
+  Kad DAW stane, playhead se vrati na to mjesto.
+* **Start: DAW bar N**: takt 1 audio zapisa (prva doba, vidi **Grid**) uvijek stoji na taktu N DAW-a,
+  kao klip u aranžmanu.
+* **Loop** (tipka L) dok DAW svira ponavlja cijeli zapis u cijelim taktovima od prve dobe (ili
+  označenu loop regiju), pa svaki krug ostaje na gridu DAW-a.
 * Dok DAW stoji, Play u pluginu pušta zvuk sam za sebe (preslušavanje).
 * **Pitch, Formant i Out Gain** se mogu automatizirati u DAW-u.
 * Cijela sesija (putanja do audio datoteke, markeri, sve postavke) sprema se u projekt DAW-a. Audio
@@ -54,7 +61,11 @@ Kako ga koristiti:
 3. Dodajte **RE-100R** kao instrument: Ableton Live – na MIDI traku; FL Studio – Channel rack → Add;
    Cubase / Studio One / Reaper / Bitwig – instrument traka.
 4. U pluginu **File → Open** (ili povucite audio datoteku u prozor), provjerite BPM, po potrebi Auto-Warp.
-5. Pokrenite DAW – audio svira u tempu DAW-a, od takta zadanog s **Start**.
+5. Pokrenite DAW – audio svira u tempu DAW-a, od playheada u pluginu (ili od takta zadanog sa
+   **Start: DAW bar N**).
+
+U verziji 0.4.1: popravljeno – ako je DAW stajao daleko od početka (npr. na taktu 52), plugin je
+skočio na kraj i šutio; sada po defaultu kreće od playheada u pluginu kad DAW krene.
 
 ## Novo u verziji 0.3
 
