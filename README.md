@@ -30,11 +30,27 @@ rasteže click-track s jakim warpom i mjeri odstupanje klikova od markera – pr
 za sve engineove. Export koristi potpuno isti put kao reprodukcija, pa datoteka zvuči identično
 onome što ste čuli.
 
+## Novo u verziji 0.4.2: Drag WAV (VST3)
+
+U VST3 pluginu umjesto **Export** i **File** sada je gumb **Drag WAV**:
+
+* Obrađeni zvuk – timestretch i warp točno kako ga čujete (tempo DAW-a uz DAW SYNC, pitch, formant,
+  trim, fade, reverse, out gain) – renderira se sam u 24-bitni WAV, sekundu nakon zadnje promjene.
+  Dok renderira, gumb pokazuje postotak; kad postane plav i piše **Drag WAV**, spreman je.
+* **Povucite gumb u DAW** – na prazno mjesto u aranžmanu (nova audio traka) ili na postojeću audio
+  traku.
+* Klik na gumb ili Ctrl+E renderira odmah; desni klik: automatsko renderiranje uklj./isklj.,
+  normalizacija na -0.3 dBFS, prikaz datoteke i mape.
+* Datoteke se čuvaju u `Dokumenti\RE-100R\Rendered` (DAW ih koristi i nakon povlačenja); "Collect all
+  and save" u DAW-u ih kopira u projekt. Mapu povremeno očistite.
+* Audio se u plugin učitava povlačenjem iz browsera DAW-a (ili Explorera) u prozor plugina; za svaki
+  slučaj postoji i **Plugin → Load an audio file...**. Samostalna aplikacija i dalje ima File i Export.
+
 ## Novo u verziji 0.4: VST3 plugin
 
 RE-100R sada postoji i kao **VST3 plugin** (instrument) – potpuno isto sučelje i sve funkcije kao
 aplikacija (warp markeri, Auto-Warp, BPM i tonalitet, pitch / formant, loop, trim, fade, reverse,
-metronom, export, batch), a reprodukcija je **sinkronizirana s DAW-om**:
+metronom, Drag WAV), a reprodukcija je **sinkronizirana s DAW-om**:
 
 * **DAW SYNC** (uključen po defaultu): tempo = tempo DAW-a (uključujući promjene i automatizaciju
   tempa), a pozicija prati transport DAW-a – play, stop, skok na drugo mjesto i DAW loop, točno na
@@ -54,15 +70,16 @@ metronom, export, batch), a reprodukcija je **sinkronizirana s DAW-om**:
 
 Kako ga koristiti:
 
-1. Installer (`RE-100R-Setup-0.4.0-x64.exe`) – ostavite uključeno **VST3 plugin**. Plugin se instalira u
+1. Installer (`RE-100R-Setup-0.4.2-x64.exe`) – ostavite uključeno **VST3 plugin**. Plugin se instalira u
    standardnu VST3 mapu (`C:\Program Files\Common Files\VST3`, ili za instalaciju "samo za mene"
    `%LOCALAPPDATA%\Programs\Common\VST3`) koju pretražuju svi DAW-ovi.
 2. U DAW-u ponovno skenirajte pluginove ako se RE-100R ne pojavi sam.
 3. Dodajte **RE-100R** kao instrument: Ableton Live – na MIDI traku; FL Studio – Channel rack → Add;
    Cubase / Studio One / Reaper / Bitwig – instrument traka.
-4. U pluginu **File → Open** (ili povucite audio datoteku u prozor), provjerite BPM, po potrebi Auto-Warp.
+4. Povucite audio datoteku iz browsera DAW-a u prozor plugina, provjerite BPM, po potrebi Auto-Warp.
 5. Pokrenite DAW – audio svira u tempu DAW-a, od playheada u pluginu (ili od takta zadanog sa
    **Start: DAW bar N**).
+6. Kad je zvuk gotov, povucite **Drag WAV** u DAW da dobijete obrađeni sample kao audio klip.
 
 U verziji 0.4.1: popravljeno – ako je DAW stajao daleko od početka (npr. na taktu 52), plugin je
 skočio na kraj i šutio; sada po defaultu kreće od playheada u pluginu kad DAW krene.
@@ -188,7 +205,7 @@ Installer (potreban [Inno Setup 6](https://jrsoftware.org/isinfo.php)): kopirati
 `THIRD_PARTY_NOTICES.md` u mapu `dist`, pa:
 
 ```bash
-iscc /DAppVersion=0.4.0 installer\RE-100R.iss
+iscc /DAppVersion=0.4.2 installer\RE-100R.iss
 ```
 
 Linux (za razvoj) radi isto, uz pakete `libasound2-dev libx11-dev libxrandr-dev libxinerama-dev

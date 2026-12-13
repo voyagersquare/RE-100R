@@ -449,10 +449,10 @@ void WarpView::paint (juce::Graphics& g)
         drawGrid (g, main, ruler);
         g.setColour (Colours::textDim);
         g.setFont (Fonts::bold (18.0f));
-        g.drawText ("Drop an audio file or project here, or use File", main, juce::Justification::centred);
+        g.drawText (emptyHint, main, juce::Justification::centred);
         g.setFont (Fonts::regular (13.0f));
         g.setColour (Colours::textFaint);
-        g.drawText ("WAV  AIFF  FLAC  MP3  OGG  .re100r", main.translated (0.0f, 26.0f), juce::Justification::centred);
+        g.drawText (emptySubHint, main.translated (0.0f, 26.0f), juce::Justification::centred);
         drawOverview (g, overviewArea());
         return;
     }

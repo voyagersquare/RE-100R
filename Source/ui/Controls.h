@@ -96,6 +96,39 @@ private:
     Icon icon;
 };
 
+/** Plugin header control: renders the processed audio to a WAV file and lets the user drag
+    that file out of the plugin into the DAW (a new audio track / clip). */
+class DragWavButton final : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    enum class State { noAudio, stale, rendering, ready, failed };
+
+    DragWavButton();
+    void setState (State s, double progress = 0.0);
+    State getState() const noexcept                { return state; }
+    void setFile (const juce::File& f)             { file = f; }
+    const juce::File& getFile() const noexcept     { return file; }
+    bool isDragging() const noexcept               { return dragging; }
+
+    std::function<void()> onRenderRequest;   // click while not up to date
+    std::function<void()> onMenu;            // right-click
+    std::function<void (bool started)> onDrag;
+
+    void paint (juce::Graphics&) override;
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit (const juce::MouseEvent&) override  { repaint(); }
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+
+private:
+    void updateTooltip();
+    State state = State::noAudio;
+    double progress = 0.0;
+    juce::File file;
+    bool dragging = false, pressed = false;
+};
+
 /** Caption-less header group separator. */
 inline void drawVerticalSeparator (juce::Graphics& g, int x, int top, int bottom)
 {

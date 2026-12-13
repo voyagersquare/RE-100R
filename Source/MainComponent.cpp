@@ -101,6 +101,56 @@ namespace
 }
 
 //==============================================================================
+/** Background render for the plugin's "Drag WAV" (works on a copy of the source, so loading
+    another file while it runs is safe). The UI polls 'finished'. */
+class WavRenderJob final : public juce::Thread
+{
+public:
+    WavRenderJob (const juce::AudioBuffer<float>& src, double sr, RenderSettings rs, juce::File f, juce::String k)
+        : juce::Thread ("RE-100R WAV render"), source (src), sampleRate (sr), settings (std::move (rs)),
+          file (std::move (f)), key (std::move (k)) {}
+
+    ~WavRenderJob() override { stopThread (5000); }
+
+    void run() override
+    {
+        juce::AudioBuffer<float> out;
+        ok = renderOffline (source, sampleRate, settings, out, [this] (double p)
+        {
+            progress = p * 0.97;
+            return ! threadShouldExit();
+        });
+
+        if (threadShouldExit())
+            ok = false;
+        else if (! ok)
+            error = "Rendering failed.";
+        else
+        {
+            // write next to the target and rename, so a half-written file is never picked up
+            file.getParentDirectory().createDirectory();
+            const auto part = file.getSiblingFile (file.getFileNameWithoutExtension() + ".part");
+            ok = writeAudioFile (part, out, sampleRate, ExportFormat::wav24, error) && part.moveFileTo (file);
+            if (! ok && error.isEmpty())
+                error = "Could not write " + file.getFullPathName();
+            part.deleteFile();
+        }
+        progress = 1.0;
+        finished = true;
+    }
+
+    const juce::AudioBuffer<float> source;
+    const double sampleRate;
+    const RenderSettings settings;
+    const juce::File file;
+    const juce::String key;
+    std::atomic<double> progress { 0.0 };
+    std::atomic<bool> finished { false };
+    bool ok = false;
+    juce::String error;
+};
+
+//==============================================================================
 MainComponent::MainComponent (PluginBridge* pluginBridge)
     : plugin (pluginBridge),
       engine (pluginBridge == nullptr),
@@ -132,6 +182,18 @@ MainComponent::MainComponent (PluginBridge* pluginBridge)
         addAndMakeVisible (b);
     for (auto* b : { &fileButton, &exportButton, &bypassButton, &metersButton, &settingsButton, &helpButton })
         addAndMakeVisible (b);
+    if (plugin != nullptr)
+    {
+        // in the DAW: audio comes from the DAW browser (drag and drop) and goes back as a WAV clip
+        fileButton.setVisible (false);
+        exportButton.setVisible (false);
+        addAndMakeVisible (dragWav);
+        autoRenderWav = settings->getBoolValue ("autoRenderWav", true);
+        dragWav.onRenderRequest = [this] { renderWav (true); };
+        dragWav.onMenu = [this] { showDragWavMenu(); };
+        dragWav.onDrag = [this] (bool started) { if (! started) updateDragWav(); };
+        warpView.setEmptyHint ("Drag an audio file here (e.g. from the DAW browser)", "WAV  AIFF  FLAC  MP3  OGG");
+    }
 
     undoButton.onClick = [this] { undo(); };
     redoButton.onClick = [this] { redo(); };
@@ -335,6 +397,7 @@ MainComponent::MainComponent (PluginBridge* pluginBridge)
 
 MainComponent::~MainComponent()
 {
+    wavJob = nullptr;
     batchWindow = nullptr;
     loadGeneration.fetch_add (1);
     pool.removeAllJobs (true, 4000);
@@ -484,9 +547,16 @@ void MainComponent::resized()
     gap (4);
     redoButton.setBounds (centreY (take (30), btnH));
     sep();
-    fileButton.setBounds (centreY (take (56), btnH));
-    gap (6);
-    exportButton.setBounds (centreY (take (68), btnH));
+    if (plugin != nullptr)
+    {
+        dragWav.setBounds (centreY (take (124), btnH));
+    }
+    else
+    {
+        fileButton.setBounds (centreY (take (56), btnH));
+        gap (6);
+        exportButton.setBounds (centreY (take (68), btnH));
+    }
     sep();
     playButton.setBounds (centreY (take (32), btnH));
     gap (4);
@@ -619,7 +689,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         if (code == 'O') { openFileDialog(); return true; }
         if (code == 'S' && mods.isShiftDown()) { saveProjectAs(); return true; }
         if (code == 'S') { saveProject(); return true; }
-        if (code == 'E') { exportDialog(); return true; }
+        if (code == 'E') { if (plugin != nullptr) renderWav (true); else exportDialog(); return true; }
         if (code == 'B') { showBatch(); return true; }
         return false;
     }
@@ -638,6 +708,8 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
 //==============================================================================
 bool MainComponent::isInterestedInFileDrag (const juce::StringArray& files)
 {
+    if (dragWav.isDragging())
+        return false;   // our own rendered WAV on its way to the DAW
     for (auto& f : files)
     {
         const juce::File file (f);
@@ -1501,12 +1573,7 @@ void MainComponent::exportDialog()
 
                          const auto format = (ExportFormat) r;
                          const auto ext = exportFormatExtension (format);
-                         juce::String name = safe->currentFile.getFileNameWithoutExtension()
-                                             + "_" + juce::String (safe->sourceBpm * safe->speed, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + "bpm";
-                         const int semis = (int) std::round (safe->pitchKnob.getValue());
-                         if (semis != 0 && safe->sourceKey().isValid())
-                             name << "_" << keyName (transposeKey (safe->sourceKey(), semis), true).replace ("#", "s");
-                         if (safe->reversed) name << "_rev";
+                         const auto name = safe->exportBaseName();
                          const auto dir = safe->projectFile != juce::File() ? safe->projectFile.getParentDirectory()
                                                                             : safe->currentFile.getParentDirectory();
                          auto chooser = std::make_shared<juce::FileChooser> ("Export audio", dir.getChildFile (name + ext), "*" + ext);
@@ -1521,10 +1588,19 @@ void MainComponent::exportDialog()
                      });
 }
 
-void MainComponent::startExport (const juce::File& file, ExportFormat format)
+juce::String MainComponent::exportBaseName() const
 {
-    engine.pause();
+    juce::String name = currentFile.getFileNameWithoutExtension()
+                        + "_" + juce::String (sourceBpm * speed, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + "bpm";
+    const int semis = (int) std::round (pitchKnob.getValue());
+    if (semis != 0 && sourceKey().isValid())
+        name << "_" << keyName (transposeKey (sourceKey(), semis), true).replace ("#", "s");
+    if (reversed) name << "_rev";
+    return name;
+}
 
+RenderSettings MainComponent::currentRenderSettings() const
+{
     RenderSettings rs;
     rs.engine = engine.getEngineType();
     rs.params.pitchSemitones = (float) pitchKnob.getValue();
@@ -1535,8 +1611,13 @@ void MainComponent::startExport (const juce::File& file, ExportFormat format)
     rs.gainDb = gainKnob.getValue();
     rs.normalise = normaliseExport;
     rs.edit = edit;
+    return rs;
+}
 
-    auto* job = new ExportJob (engine.getSource(), engine.getSourceSampleRate(), std::move (rs), file, format);
+void MainComponent::startExport (const juce::File& file, ExportFormat format)
+{
+    engine.pause();
+    auto* job = new ExportJob (engine.getSource(), engine.getSourceSampleRate(), currentRenderSettings(), file, format);
     job->launchThread();
 }
 
@@ -1566,9 +1647,11 @@ void MainComponent::showHelp()
         "B\tbypass (hear the original)\n"
         "C\tmetronome click on/off\n"
         "Q\tAuto-Warp (quantise hits to the grid)\n"
-        "Ctrl+O / Ctrl+E\topen / export\n"
-        "Ctrl+S / Ctrl+Shift+S\tsave project / save as\n"
-        "Ctrl+B\tbatch processing\n"
+        + juce::String (plugin != nullptr
+            ? "Ctrl+E\trender the WAV for Drag WAV (then drag it into the DAW)\n"
+            : "Ctrl+O / Ctrl+E\topen / export\n"
+              "Ctrl+S / Ctrl+Shift+S\tsave project / save as\n"
+              "Ctrl+B\tbatch processing\n") +
         "Ctrl+Z / Ctrl+Y\tundo / redo marker edits\n"
         "Mouse wheel\tzoom,  Shift+wheel: scroll,  drag empty area: scroll\n"
         "0 / + / -\tzoom to fit / in / out\n\n"
@@ -1683,6 +1766,7 @@ void MainComponent::showPluginMenu()
     m.addItem (4, "Start whenever the DAW starts (from the plugin's playhead)", hostSync, startOnPlay);
     m.addItem (2, "Start at a fixed DAW bar (" + juce::String (startBar) + ")...", hostSync, ! startOnPlay);
     m.addSeparator();
+    m.addItem (5, "Load an audio file...");
     m.addItem (3, "How DAW sync works...");
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&settingsButton),
                      [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
@@ -1690,6 +1774,7 @@ void MainComponent::showPluginMenu()
                          if (safe == nullptr) return;
                          if (r == 1) { safe->setHostSync (! safe->hostSync); safe->setDirty (true); }
                          if (r == 2) safe->askStartBar();
+                         if (r == 5) safe->openFileDialog();
                          if (r == 4) { safe->startOnPlay = true; safe->setHostSync (safe->hostSync); safe->setDirty (true); }
                          if (r == 3)
                              juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "DAW sync",
@@ -1751,6 +1836,9 @@ void MainComponent::pluginTimer()
             lastParam[i] = pv;
     }
 
+    if (timerTicks % 3 == 0)
+        updateDragWav();
+
     // session changes -> DAW project state (a few times a second is plenty)
     if (++timerTicks % 10 == 0 && ! loading)
     {
@@ -1761,6 +1849,193 @@ void MainComponent::pluginTimer()
             if (onStateChanged) onStateChanged (json);
         }
     }
+}
+
+//============================================================================== plugin: Drag WAV
+juce::String MainComponent::wavRenderKey() const
+{
+    // everything that changes the rendered audio
+    const auto rs = currentRenderSettings();
+    juce::String k;
+    k << currentFile.getFullPathName() << "|" << currentFile.getSize() << "|" << currentFile.getLastModificationTime().toMilliseconds()
+      << "|" << engine.getSourceSampleRate() << "|" << (int) rs.engine << "|" << (reversed ? 1 : 0)
+      << "|" << juce::String (rs.params.pitchSemitones, 4) << "|" << juce::String (rs.params.formantSemitones, 4)
+      << "|" << (rs.params.preserveFormants ? 1 : 0) << "|" << juce::String (rs.speed, 6)
+      << "|" << juce::String (rs.gainDb, 3) << "|" << (rs.normalise ? 1 : 0)
+      << "|" << juce::String (rs.edit.trimStart, 6) << "|" << juce::String (rs.edit.trimEnd, 6)
+      << "|" << juce::String (rs.edit.fadeIn, 6) << "|" << juce::String (rs.edit.fadeOut, 6);
+    for (const auto& m : rs.markers)
+        k << "|" << juce::String (m.src, 6) << ":" << juce::String (m.warped, 6);
+    return k;
+}
+
+juce::File MainComponent::wavFileForKey (const juce::String& key) const
+{
+    // kept (not temporary): the DAW keeps referring to the file after the drop
+    const auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                         .getChildFile ("RE-100R").getChildFile ("Rendered");
+    const auto hash = juce::String::toHexString ((juce::int64) key.hashCode64()).paddedLeft ('0', 16).getLastCharacters (8);
+    return dir.getChildFile (juce::File::createLegalFileName (exportBaseName()) + "_" + hash + ".wav");
+}
+
+void MainComponent::cancelWavRender()
+{
+    wavJob = nullptr;   // stops the thread
+}
+
+void MainComponent::renderWav (bool force)
+{
+    if (! engine.hasSource() || loading)
+        return;
+
+    const auto key = wavRenderKey();
+    if (wavJob != nullptr)
+    {
+        if (wavJob->key == key)
+            return;
+        cancelWavRender();
+    }
+
+    const auto file = wavFileForKey (key);
+    if (! force && file.existsAsFile())
+        return;
+    if (force && key == renderedKey && renderedFile.existsAsFile())
+        return;
+
+    failedKey.clear();
+    wavJob = std::make_unique<WavRenderJob> (engine.getSource(), engine.getSourceSampleRate(), currentRenderSettings(), file, key);
+    wavJob->startThread (juce::Thread::Priority::low);
+    dragWav.setState (DragWavButton::State::rendering, 0.0);
+}
+
+void MainComponent::updateDragWav()
+{
+    if (plugin == nullptr || dragWav.isDragging())
+        return;
+
+    if (! engine.hasSource() || loading)
+    {
+        cancelWavRender();
+        dragWav.setState (DragWavButton::State::noAudio);
+        return;
+    }
+
+    const auto key = wavRenderKey();
+    const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+
+    if (wavJob != nullptr)
+    {
+        if (wavJob->finished)
+        {
+            if (wavJob->ok)
+            {
+                renderedKey = wavJob->key;
+                renderedFile = wavJob->file;
+            }
+            else
+            {
+                failedKey = wavJob->key;
+                if (wavJob->error.isNotEmpty())
+                {
+                    status = "Drag WAV: " + wavJob->error;
+                    repaint();
+                }
+            }
+            wavJob = nullptr;
+        }
+        else if (wavJob->key != key)
+        {
+            cancelWavRender();   // the settings changed while rendering: start again once they settle
+            pendingKey = key;
+            pendingSince = now;
+        }
+        else
+        {
+            dragWav.setState (DragWavButton::State::rendering, wavJob->progress.load());
+            return;
+        }
+    }
+
+    if (key == renderedKey && renderedFile.existsAsFile())
+    {
+        dragWav.setFile (renderedFile);
+        dragWav.setState (DragWavButton::State::ready);
+        return;
+    }
+
+    if (key != pendingKey)
+    {
+        pendingKey = key;
+        pendingSince = now;
+
+        // rendered before (same audio and settings)? use that file
+        const auto cached = wavFileForKey (key);
+        if (cached.existsAsFile())
+        {
+            renderedKey = key;
+            renderedFile = cached;
+            dragWav.setFile (cached);
+            dragWav.setState (DragWavButton::State::ready);
+            return;
+        }
+    }
+
+    if (key == failedKey)
+    {
+        dragWav.setState (DragWavButton::State::failed);
+        return;
+    }
+
+    dragWav.setState (DragWavButton::State::stale);
+
+    // render on its own once the edits have settled for a moment
+    if (autoRenderWav && now - pendingSince > 1.2)
+        renderWav (false);
+}
+
+void MainComponent::showDragWavMenu()
+{
+    const bool ready = dragWav.getState() == DragWavButton::State::ready;
+    juce::PopupMenu m;
+    m.addSectionHeader ("Drag WAV - drag the processed audio into the DAW");
+    m.addItem (1, "Render now (Ctrl+E)", engine.hasSource() && ! loading && ! ready);
+    m.addItem (2, "Render automatically after changes", true, autoRenderWav);
+    m.addItem (3, "Normalise to -0.3 dBFS", true, normaliseExport);
+    m.addSeparator();
+    m.addItem (4, "Show the WAV file", ready);
+    m.addItem (5, "Open the folder of rendered WAVs");
+    m.addSeparator();
+    m.addItem (6, "How Drag WAV works...");
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&dragWav),
+                     [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+                     {
+                         if (safe == nullptr) return;
+                         if (r == 1) safe->renderWav (true);
+                         if (r == 2)
+                         {
+                             safe->autoRenderWav = ! safe->autoRenderWav;
+                             safe->settings->setValue ("autoRenderWav", safe->autoRenderWav);
+                         }
+                         if (r == 3) { safe->normaliseExport = ! safe->normaliseExport; safe->updateDragWav(); }
+                         if (r == 4) safe->renderedFile.revealToUser();
+                         if (r == 5)
+                         {
+                             auto dir = safe->wavFileForKey ({}).getParentDirectory();
+                             dir.createDirectory();
+                             dir.startAsProcess();
+                         }
+                         if (r == 6)
+                             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Drag WAV",
+                                 "Drag WAV renders the audio exactly as you hear it - time-stretched and warped, at the "
+                                 "current tempo (the DAW tempo with DAW SYNC on), with pitch, formant, trim, fades, reverse "
+                                 "and output gain - into a 24-bit WAV file.\n\n"
+                                 "When the button turns blue and says \"Drag WAV\", drag it into the DAW: drop it on an empty "
+                                 "area of the arrangement to get a new audio track, or on an existing audio track.\n\n"
+                                 "The file is rendered automatically a moment after you stop editing (or click the button / "
+                                 "press Ctrl+E). Files are kept in Documents\\RE-100R\\Rendered, because the DAW keeps "
+                                 "using them; use \"Collect all and save\" in the DAW to copy them into the project, and "
+                                 "clean the folder from time to time.");
+                     });
 }
 
 } // namespace re100r

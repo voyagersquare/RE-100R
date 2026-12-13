@@ -293,6 +293,35 @@ int main (int argc, char** argv)
         second = nullptr;
     }
 
+    // ---- Drag WAV: the processed audio is rendered on its own (after the edits settle)
+    {
+        const auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("RE-100R").getChildFile ("Rendered");
+        auto findRendered = [&] { return dir.findChildFiles (juce::File::findFiles, false, "re100r_plugintest_clicks_*bpm_*.wav"); };
+        for (auto& f : findRendered()) f.deleteFile();
+
+        juce::Array<juce::File> files;
+        for (int i = 0; i < 300 && files.isEmpty(); ++i)
+        {
+            pump (100);
+            files = findRendered();
+        }
+        check (files.size() == 1, "Drag WAV rendered " + (files.isEmpty() ? juce::String ("nothing") : files[0].getFileName()));
+        if (files.size() == 1)
+        {
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (files[0]));
+            const auto name = files[0].getFileNameWithoutExtension();
+            const double bpm = name.fromFirstOccurrenceOf ("clicks_", false, false).upToFirstOccurrenceOf ("bpm", false, false).getDoubleValue();
+            const double expected = 12.0 * srcBpm / juce::jmax (1.0, bpm);
+            const double got = r != nullptr ? (double) r->lengthInSamples / r->sampleRate : 0.0;
+            check (r != nullptr && r->numChannels == 2 && r->bitsPerSample == 24 && std::abs (got - expected) < 0.02 * expected,
+                   "rendered WAV: " + juce::String (got, 3) + " s at " + juce::String (bpm) + " BPM (expected " + juce::String (expected, 3) + " s)");
+            r = nullptr;
+            files[0].deleteFile();
+        }
+    }
+
     if (gui)
     {
         for (int i = 0; i < 2; ++i)

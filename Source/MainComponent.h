@@ -4,6 +4,7 @@
 
 #include "audio/AudioEngine.h"
 #include "dsp/Analysis.h"
+#include "dsp/OfflineRenderer.h"
 #include "Project.h"
 #include "ui/BatchWindow.h"
 #include "ui/Controls.h"
@@ -15,6 +16,8 @@
 
 namespace re100r
 {
+
+class WavRenderJob;
 
 /** Links to the VST3 plugin (null in the standalone application). */
 struct PluginBridge
@@ -118,6 +121,16 @@ private:
     void updateSyncControls();
     void pluginTimer();
 
+    // plugin: "Drag WAV" (render the processed audio, drag the file into the DAW)
+    juce::String exportBaseName() const;
+    RenderSettings currentRenderSettings() const;
+    juce::String wavRenderKey() const;
+    juce::File wavFileForKey (const juce::String& key) const;
+    void renderWav (bool force);
+    void cancelWavRender();
+    void updateDragWav();
+    void showDragWavMenu();
+
     //============================================================================== model
     PluginBridge* const plugin;
     std::unique_ptr<juce::PropertiesFile> settings;
@@ -153,6 +166,11 @@ private:
     juce::String lastStateJson, restoredJson;
     double lastParam[3] { 1.0e9, 1.0e9, 1.0e9 };
     int timerTicks = 0;
+    std::unique_ptr<WavRenderJob> wavJob;
+    juce::String renderedKey, failedKey, pendingKey;
+    juce::File renderedFile;
+    double pendingSince = 0.0;
+    bool autoRenderWav = true;
 
     //============================================================================== header
     juce::Rectangle<int> logoArea;
@@ -161,6 +179,7 @@ private:
     IconButton undoButton { IconButton::Icon::undo, "Undo (Ctrl+Z)" };
     IconButton redoButton { IconButton::Icon::redo, "Redo (Ctrl+Y)" };
     juce::TextButton fileButton { "File" }, exportButton { "Export" };
+    DragWavButton dragWav;
     IconButton playButton { IconButton::Icon::play, "Play / Pause (Space)" };
     IconButton stopButton { IconButton::Icon::stop, "Stop and return (Enter)" };
     IconButton loopButton { IconButton::Icon::loop, "Loop (L) - drag in the ruler to set a region", true };

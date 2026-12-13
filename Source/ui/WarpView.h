@@ -59,7 +59,12 @@ public:
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
+    /** Text shown while no audio is loaded. */
+    void setEmptyHint (const juce::String& main, const juce::String& sub) { emptyHint = main; emptySubHint = sub; repaint(); }
+
 private:
+    juce::String emptyHint { "Drop an audio file or project here, or use File" };
+    juce::String emptySubHint { "WAV  AIFF  FLAC  MP3  OGG  .re100r" };
     enum class Drag { none, marker, markerSource, pan, loop, overview, trimStart, trimEnd, fadeIn, fadeOut };
 
     // geometry

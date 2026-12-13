@@ -244,4 +244,129 @@ void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
     }
 }
 
+//==============================================================================
+DragWavButton::DragWavButton()
+{
+    setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    updateTooltip();
+}
+
+void DragWavButton::setState (State s, double p)
+{
+    p = juce::jlimit (0.0, 1.0, p);
+    if (s == state && (s != State::rendering || std::abs (p - progress) < 0.005))
+        return;
+    state = s;
+    progress = p;
+    setMouseCursor (state == State::ready ? juce::MouseCursor::DraggingHandCursor
+                                          : (state == State::noAudio ? juce::MouseCursor::NormalCursor
+                                                                     : juce::MouseCursor::PointingHandCursor));
+    updateTooltip();
+    repaint();
+}
+
+void DragWavButton::updateTooltip()
+{
+    switch (state)
+    {
+        case State::noAudio:   setTooltip ("Load audio first. Then drag the processed WAV from here into the DAW (right-click for options)"); break;
+        case State::stale:     setTooltip ("Click to render the stretched / warped audio, then drag it into the DAW (Ctrl+E)"); break;
+        case State::rendering: setTooltip ("Rendering the processed audio..."); break;
+        case State::ready:     setTooltip ("Drag this WAV into the DAW (e.g. onto an empty audio track)\n" + file.getFileName()); break;
+        case State::failed:    setTooltip ("Rendering failed - click to try again"); break;
+    }
+}
+
+void DragWavButton::paint (juce::Graphics& g)
+{
+    auto r = getLocalBounds().toFloat().reduced (0.5f);
+    const float corner = 5.0f;
+    const bool over = isMouseOver (true);
+    const bool ready = state == State::ready;
+
+    auto fill = ready ? Colours::accentDeep.withAlpha (over ? 0.8f : 0.6f) : (over && state != State::noAudio ? Colours::buttonHover : Colours::buttonFill);
+    if (pressed) fill = fill.brighter (0.08f);
+    g.setColour (fill);
+    g.fillRoundedRectangle (r, corner);
+
+    if (state == State::rendering)
+    {
+        g.saveState();
+        g.reduceClipRegion (r.withWidth (r.getWidth() * (float) progress).toNearestInt());
+        g.setColour (Colours::accentDeep.withAlpha (0.75f));
+        g.fillRoundedRectangle (r, corner);
+        g.restoreState();
+    }
+
+    g.setColour (ready ? Colours::accent : (state == State::failed ? juce::Colour (0xffe0464c) : Colours::buttonEdge.withAlpha (over ? 1.0f : 0.7f)));
+    g.drawRoundedRectangle (r, corner, ready ? 1.2f : 1.0f);
+
+    // grip (2 x 3 dots) on the left
+    auto content = r.reduced (8.0f, 0.0f);
+    auto grip = content.removeFromLeft (8.0f);
+    g.setColour (ready ? Colours::accentBright : Colours::textFaint);
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 2; ++col)
+            g.fillEllipse (grip.getX() + (float) col * 5.0f, grip.getCentreY() - 6.0f + (float) row * 5.0f, 2.6f, 2.6f);
+    content.removeFromLeft (4.0f);
+
+    juce::String text;
+    switch (state)
+    {
+        case State::noAudio:
+        case State::ready:     text = "Drag WAV"; break;
+        case State::stale:     text = "Render WAV"; break;
+        case State::rendering: text = "Render " + juce::String (juce::roundToInt (progress * 100.0)) + "%"; break;
+        case State::failed:    text = "Retry WAV"; break;
+    }
+    g.setFont (Fonts::bold (juce::jmin (14.5f, (float) getHeight() * 0.52f)));
+    g.setColour (state == State::noAudio ? Colours::textFaint : Colours::text);
+    g.drawFittedText (text, content.toNearestInt(), juce::Justification::centred, 1);
+}
+
+void DragWavButton::mouseDown (const juce::MouseEvent& e)
+{
+    if (e.mods.isPopupMenu())
+    {
+        if (onMenu) onMenu();
+        return;
+    }
+    pressed = true;
+    repaint();
+    if ((state == State::stale || state == State::failed) && onRenderRequest)
+        onRenderRequest();
+}
+
+void DragWavButton::mouseDrag (const juce::MouseEvent& e)
+{
+    if (state != State::ready || dragging || ! pressed || e.mods.isPopupMenu() || e.getDistanceFromDragStart() < 4)
+        return;
+    if (! file.existsAsFile())
+    {
+        setState (State::stale);
+        if (onRenderRequest) onRenderRequest();
+        return;
+    }
+
+    dragging = true;
+    if (onDrag) onDrag (true);
+    juce::Component::SafePointer<DragWavButton> safe (this);
+    // on Windows this runs the OLE drag loop and returns when the file has been dropped
+    juce::DragAndDropContainer::performExternalDragDropOfFiles ({ file.getFullPathName() }, false, this,
+                                                                [safe]
+                                                                {
+                                                                    if (safe == nullptr || ! safe->dragging) return;
+                                                                    safe->dragging = false;
+                                                                    safe->pressed = false;
+                                                                    if (safe->onDrag) safe->onDrag (false);
+                                                                    safe->repaint();
+                                                                });
+}
+
+void DragWavButton::mouseUp (const juce::MouseEvent&)
+{
+    pressed = false;
+    repaint();
+}
+
 } // namespace re100r
