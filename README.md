@@ -1,10 +1,10 @@
-# RE-100R Warp
+# RE-100R
 
 Samostalni (standalone) program za **Windows 11** za **time-stretch** i **warp** audio zapisa:
 mijenjanje tempa bez promjene visine tona, promjenu visine tona bez promjene tempa, te ručno
 "warpanje" (poravnavanje) audio zapisa pomoću warp markera — kao u modernim DAW-ovima.
 
-![RE-100R Warp](docs/screenshot.png)
+![RE-100R](docs/screenshot.png)
 
 Sučelje je tamno, u stilu modernih mixing plugina: waveform s obojenim warp markerima koji sjede na
 bijeloj krivulji brzine reprodukcije, analizator spektra (ulaz/izlaz) i IN/OUT metri.
@@ -29,6 +29,13 @@ koji izvorni uzorak mora zvučati u kojem trenutku izlaza. Ugrađeni test (`re10
 rasteže click-track s jakim warpom i mjeri odstupanje klikova od markera – prosjek je oko 3–6 ms
 za sve engineove. Export koristi potpuno isti put kao reprodukcija, pa datoteka zvuči identično
 onome što ste čuli.
+
+## Novo u verziji 0.3
+
+* Program se sada zove samo **RE-100R** (`RE-100R.exe`).
+* **Windows installer** (`RE-100R-Setup-0.3.0-x64.exe`): Start izbornik, prečac na desktopu,
+  `.re100r` projekti se otvaraju dvoklikom, "Open with" za audio datoteke, deinstalacija preko
+  Settings → Apps. Uz installer je i prijenosna zip verzija.
 
 ## Novo u verziji 0.2.1
 
@@ -102,14 +109,25 @@ onome što ste čuli.
 | kotačić miša | zoom, Shift+kotačić = scroll |
 | 0 / + / - | zoom na cijeli zapis / zoom in / zoom out |
 
-## Preuzimanje gotovog .exe
+## Preuzimanje i instalacija (Windows 11)
 
-Svaki push na GitHub automatski pokreće build (GitHub Actions, `windows-latest`).
-Gotov program se nalazi na stranici **Actions → zadnji "Build" run → Artifacts →
-`RE-100R-Warp-windows-x64`**. Unutra je `RE-100R Warp.exe` – jedna datoteka, ne treba instalacija
-ni Visual C++ redistributable.
+Na stranici [Releases](https://github.com/voyagersquare/RE-100R/releases/latest) su dvije datoteke:
 
-Kad se napravi git tag oblika `v0.2.0`, isti build automatski objavi i GitHub Release sa zip datotekom.
+* **`RE-100R-Setup-<verzija>-x64.exe`** – installer (preporučeno). Instalira program u
+  `Program Files` (ili samo za trenutnog korisnika, bez administratorskih prava), napravi prečac u
+  Start izborniku i po želji na desktopu, poveže `.re100r` projekte s programom (dvoklik otvara
+  projekt), doda RE-100R u "Open with" za WAV / AIFF / FLAC / MP3 / OGG i upiše se u
+  **Settings → Apps** za deinstalaciju. Nova verzija se instalira preko stare (postavke ostaju).
+* **`RE-100R-windows-x64-portable.zip`** – prijenosna verzija bez instalacije: raspakirati i pokrenuti
+  `RE-100R.exe`.
+
+Nije potreban Visual C++ redistributable. Installer nije digitalno potpisan, pa Windows SmartScreen pri
+prvom pokretanju može prikazati upozorenje: **More info → Run anyway**.
+
+Svaki push na GitHub automatski pokreće build (GitHub Actions, `windows-latest`) koji napravi i
+testira installer (tiha instalacija, pokretanje, deinstalacija); rezultat je u **Actions → "Build" run →
+Artifacts**. Kad se napravi git tag oblika `v0.3.0` (s malim **v**), isti build objavi GitHub Release
+s installerom i zip datotekom.
 
 ## Build na vlastitom računalu (Windows)
 
@@ -123,8 +141,15 @@ cmake -S . -B build -A x64
 cmake --build build --config Release --parallel
 ```
 
-Program: `build\RE100R_artefacts\Release\RE-100R Warp.exe`.
+Program: `build\RE100R_artefacts\Release\RE-100R.exe`.
 Sve zavisnosti (JUCE, Rubber Band, Signalsmith Stretch) CMake skida sam pri prvoj konfiguraciji.
+
+Installer (potreban [Inno Setup 6](https://jrsoftware.org/isinfo.php)): kopirati `RE-100R.exe`,
+`re100r-cli.exe` (preimenovan iz `re100r_cli.exe`), `README.md` i `THIRD_PARTY_NOTICES.md` u mapu `dist`, pa:
+
+```bash
+iscc /DAppVersion=0.3.0 installer\RE-100R.iss
+```
 
 Linux (za razvoj) radi isto, uz pakete `libasound2-dev libx11-dev libxrandr-dev libxinerama-dev
 libxcursor-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev`.
@@ -145,6 +170,7 @@ Source/
   ui/                  tema, warp editor (markeri, trim, fade), analizator, metri, kontrole, batch prozor
   MainComponent        glavni prozor
 tools/cli.cpp          komandna linija za render i testove (re100r-cli)
+installer/RE-100R.iss  Windows installer (Inno Setup 6)
 ```
 
 `re100r-cli` primjeri:

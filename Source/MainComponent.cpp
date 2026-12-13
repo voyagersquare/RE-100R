@@ -978,8 +978,8 @@ void MainComponent::updateTitle()
     juce::String name;
     if (projectFile != juce::File()) name = projectFile.getFileNameWithoutExtension();
     else if (currentFile != juce::File()) name = currentFile.getFileName();
-    const auto title = name.isEmpty() ? juce::String ("RE-100R Warp")
-                                      : name + (dirty ? " *" : "") + "  -  RE-100R Warp";
+    const auto title = name.isEmpty() ? juce::String ("RE-100R")
+                                      : name + (dirty ? " *" : "") + "  -  RE-100R";
     if (onTitleChanged) onTitleChanged (title);
 }
 
@@ -1502,7 +1502,7 @@ void MainComponent::showSettings()
 
 void MainComponent::showHelp()
 {
-    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "RE-100R Warp - shortcuts",
+    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "RE-100R - shortcuts",
         "Space\tplay / pause\n"
         "Enter\tstop and return\n"
         "L\tloop on/off (drag in the top ruler to set a loop region)\n"

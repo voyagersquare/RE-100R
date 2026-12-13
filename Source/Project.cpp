@@ -6,7 +6,7 @@ namespace re100r
 juce::String ProjectState::toJson (const juce::File& projectFile) const
 {
     auto* root = new juce::DynamicObject();
-    root->setProperty ("app", "RE-100R Warp");
+    root->setProperty ("app", "RE-100R");
     root->setProperty ("version", formatVersion);
     root->setProperty ("audioFile", audioFile.getFullPathName());
     root->setProperty ("audioFileRelative", audioFile.getRelativePathFrom (projectFile.getParentDirectory()).replaceCharacter ('\\', '/'));

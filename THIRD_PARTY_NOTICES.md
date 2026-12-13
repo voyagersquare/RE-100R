@@ -1,6 +1,6 @@
 # Third-party components
 
-RE-100R Warp is built with the following libraries. They are downloaded at build time by CMake
+RE-100R is built with the following libraries. They are downloaded at build time by CMake
 (`FetchContent`) and are not stored in this repository, except the Inter font files.
 
 | Component | Version | License | Use |

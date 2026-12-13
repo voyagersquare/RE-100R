@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(RE100R VERSION 0.2.1 LANGUAGES C CXX)
+project(RE100R VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -84,7 +84,7 @@ endfunction()
 # ---------------------------------------------------------------- GUI application
 if(RE100R_BUILD_APP)
 juce_add_gui_app(RE100R
-    PRODUCT_NAME "RE-100R Warp"
+    PRODUCT_NAME "RE-100R"
     COMPANY_NAME "VoyagerSquare"
     BUNDLE_ID    com.voyagersquare.re100r
     VERSION      ${PROJECT_VERSION}
