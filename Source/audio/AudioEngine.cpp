@@ -42,17 +42,21 @@ namespace
 }
 
 //==============================================================================
-AudioEngine::AudioEngine()
+AudioEngine::AudioEngine (bool openDevice) : usesDevice (openDevice)
 {
     formatManager.registerBasicFormats();
     rebuildEngine();
-    deviceManager.addAudioCallback (this);
+    if (usesDevice)
+        deviceManager.addAudioCallback (this);
 }
 
 AudioEngine::~AudioEngine()
 {
-    deviceManager.removeAudioCallback (this);
-    deviceManager.closeAudioDevice();
+    if (usesDevice)
+    {
+        deviceManager.removeAudioCallback (this);
+        deviceManager.closeAudioDevice();
+    }
 }
 
 //==============================================================================
@@ -210,8 +214,12 @@ AudioEngine::Levels AudioEngine::getAndResetPeaks() noexcept
 //==============================================================================
 void AudioEngine::audioDeviceAboutToStart (juce::AudioIODevice* device)
 {
-    const double newRate = device->getCurrentSampleRate();
-    const int newBlock = std::max (512, device->getCurrentBufferSizeSamples());
+    prepare (device->getCurrentSampleRate(), device->getCurrentBufferSizeSamples());
+}
+
+void AudioEngine::prepare (double newRate, int blockSize)
+{
+    const int newBlock = std::max (512, blockSize);
 
     const juce::SpinLock::ScopedLockType sl (stateLock);
     const bool rateChanged = std::abs (newRate - deviceRate.load()) > 0.5;
@@ -228,6 +236,11 @@ void AudioEngine::audioDeviceStopped() {}
 void AudioEngine::audioDeviceIOCallbackWithContext (const float* const*, int, float* const* outputs, int numOut,
                                                      int numSamples, const juce::AudioIODeviceCallbackContext&)
 {
+    process (outputs, numOut, numSamples, nullptr);
+}
+
+void AudioEngine::process (float* const* outputs, int numOut, int numSamples, const HostSync* host)
+{
     for (int c = 0; c < numOut; ++c)
         if (outputs[c] != nullptr)
             juce::FloatVectorOperations::clear (outputs[c], numSamples);
@@ -238,10 +251,19 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const*, int, fl
 
     const double rate = deviceRate.load();
 
+    // DAW sync: tempo = host tempo / source tempo
+    const double srcBpm = gridBpm.load();
+    const bool synced = host != nullptr && srcBpm > 0.0 && host->bpm > 0.0;
+    if (! synced && wasHostDriven)
+    {
+        wasHostDriven = false;
+        hostPlaying.store (false);
+    }
+
     // ---- pick up warp map / tempo changes, keeping the current source position
     {
         const uint32_t v = warpVersion.load();
-        const double newSpeed = speed.load();
+        const double newSpeed = synced ? juce::jlimit (0.05, 20.0, host->bpm / srcBpm) : speed.load();
         if (v != activeWarpVersion || newSpeed != activeSpeed)
         {
             const juce::SpinLock::ScopedTryLockType wl (warpLock);
@@ -273,15 +295,53 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const*, int, fl
         }
     }
 
-    const double seek = pendingSeek.exchange (-1.0);
-    if (seek >= 0.0)
+    // output-timeline region: trim, loop
+    struct Region { int64_t startOut, endOut, loopStartOut, boundary; bool loop; };
+    auto regionFor = [&]
     {
-        outPos = (int64_t) std::llround (map.outSampleForSource (seek * rate));
-        needsStart.store (true);
-    }
+        Region g;
+        const double t0 = juce::jmax (0.0, trimStart.load());
+        g.startOut = (int64_t) std::llround (map.outSampleForSource (t0 * rate));
+        g.endOut = trimEnd.load() < 0.0 ? (int64_t) std::llround (map.totalOutputSamples())
+                                        : (int64_t) std::llround (map.outSampleForSource (trimEnd.load() * rate));
+        g.loop = loopEnabled.load() && loopEnd.load() > loopStart.load() + 0.01;
+        g.loopStartOut = g.loop ? std::max (g.startOut, (int64_t) std::llround (map.outSampleForSource (loopStart.load() * rate)))
+                                : g.startOut;
+        g.boundary = g.loop ? std::min (g.endOut, (int64_t) std::llround (map.outSampleForSource (loopEnd.load() * rate)))
+                            : g.endOut;
+        return g;
+    };
 
-    if (! playing.load())
-        return;
+    const double seek = pendingSeek.exchange (-1.0);
+    if (synced)
+    {
+        // the host position decides where we are; a local seek is ignored while the host plays
+        const double warped = gridOffset.load() + (host->ppq - host->startPpq) * 60.0 / srcBpm;
+        double desired = map.outSampleForWarped (warped);
+        const auto g = regionFor();
+        if (g.loop && g.boundary > g.loopStartOut && desired >= (double) g.loopStartOut)
+            desired = (double) g.loopStartOut + std::fmod (desired - (double) g.loopStartOut, (double) (g.boundary - g.loopStartOut));
+        const auto d = (int64_t) std::llround (desired);
+
+        // a jump (host relocate, host loop, tempo change) restarts the stretcher exactly at the new spot;
+        // the small rounding differences of a continuous transport are absorbed by the engines' drift lock
+        if (! wasHostDriven || std::abs (d - outPos) > (int64_t) (0.02 * rate))
+            needsStart.store (true);
+        outPos = d;
+        wasHostDriven = true;
+        hostPlaying.store (true);
+        playing.store (false);
+    }
+    else
+    {
+        if (seek >= 0.0)
+        {
+            outPos = (int64_t) std::llround (map.outSampleForSource (seek * rate));
+            needsStart.store (true);
+        }
+        if (! playing.load())
+            return;
+    }
 
     const float gain = outputGain.load();
     const int ch = renderBuffer.getNumChannels();
@@ -290,15 +350,19 @@ void AudioEngine::audioDeviceIOCallbackWithContext (const float* const*, int, fl
     while (done < numSamples)
     {
         // trim region on the output timeline
-        const double t0 = juce::jmax (0.0, trimStart.load());
-        const int64_t startOut = (int64_t) std::llround (map.outSampleForSource (t0 * rate));
-        const int64_t endOut = trimEnd.load() < 0.0 ? (int64_t) std::llround (map.totalOutputSamples())
-                                                    : (int64_t) std::llround (map.outSampleForSource (trimEnd.load() * rate));
-        const bool region = loopEnabled.load() && loopEnd.load() > loopStart.load() + 0.01;
-        const int64_t loopStartOut = region ? std::max (startOut, (int64_t) std::llround (map.outSampleForSource (loopStart.load() * rate)))
-                                            : startOut;
-        const int64_t boundary = region ? std::min (endOut, (int64_t) std::llround (map.outSampleForSource (loopEnd.load() * rate)))
-                                        : endOut;
+        const auto g = regionFor();
+        const int64_t startOut = g.startOut, endOut = g.endOut, loopStartOut = g.loopStartOut, boundary = g.boundary;
+
+        if (synced && (outPos < startOut || (outPos >= endOut && ! g.loop)))
+        {
+            // host-driven: before the start / after the end of the audio there is silence, time keeps running
+            const int64_t gap = outPos < startOut ? startOut - outPos : (int64_t) (numSamples - done);
+            const int n = (int) std::min<int64_t> (gap, numSamples - done);
+            outPos += n;
+            done += n;
+            needsStart.store (true);
+            continue;
+        }
 
         if (outPos >= boundary || outPos < startOut)
         {

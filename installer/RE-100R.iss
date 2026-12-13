@@ -1,8 +1,9 @@
 ; RE-100R - Windows installer (Inno Setup 6)
 ;
 ; Built by GitHub Actions; locally:
-;   iscc /DAppVersion=0.3.0 /DSourceDir=..\dist installer\RE-100R.iss
-; SourceDir must contain RE-100R.exe, re100r-cli.exe, README.md and THIRD_PARTY_NOTICES.md.
+;   iscc /DAppVersion=0.4.0 /DSourceDir=..\dist installer\RE-100R.iss
+; SourceDir must contain RE-100R.exe, re100r-cli.exe, the RE-100R.vst3 bundle folder, README.md and
+; THIRD_PARTY_NOTICES.md. Components: the application and the VST3 plugin (both by default).
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -58,19 +59,32 @@ RestartApplications=no
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Types]
+Name: "full";   Description: "Application and VST3 plugin"
+Name: "app";    Description: "Application only"
+Name: "plugin"; Description: "VST3 plugin only"
+Name: "custom"; Description: "Custom"; Flags: iscustom
+
+[Components]
+Name: "app";  Description: "RE-100R application (standalone)"; Types: full app custom
+Name: "vst3"; Description: "RE-100R VST3 plugin (Ableton Live, FL Studio, Cubase, Studio One, Reaper, Bitwig ...)"; Types: full plugin custom
+
 [Tasks]
-Name: "desktopicon";  Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "assocproject"; Description: "Open RE-100R projects (.re100r) with RE-100R"; GroupDescription: "File associations:"
-Name: "openwithaudio"; Description: "Add RE-100R to ""Open with"" for audio files (WAV, AIFF, FLAC, MP3, OGG)"; GroupDescription: "File associations:"
+Name: "desktopicon";  Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Components: app
+Name: "assocproject"; Description: "Open RE-100R projects (.re100r) with RE-100R"; GroupDescription: "File associations:"; Components: app
+Name: "openwithaudio"; Description: "Add RE-100R to ""Open with"" for audio files (WAV, AIFF, FLAC, MP3, OGG)"; GroupDescription: "File associations:"; Components: app
 
 [Files]
-Source: "{#SourceDir}\{#AppExe}";                 DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\re100r-cli.exe";            DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\{#AppExe}";                 DestDir: "{app}"; Flags: ignoreversion; Components: app
+Source: "{#SourceDir}\re100r-cli.exe";            DestDir: "{app}"; Flags: ignoreversion; Components: app
+; VST3: the standard folder, C:\Program Files\Common Files\VST3 (all users) or
+; %LOCALAPPDATA%\Programs\Common\VST3 (install for me only) - every DAW scans these
+Source: "{#SourceDir}\RE-100R.vst3\*";            DestDir: "{autocf}\VST3\RE-100R.vst3"; Flags: ignoreversion recursesubdirs createallsubdirs; Components: vst3
 Source: "{#SourceDir}\README.md";                 DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md";    DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#AppName}";                Filename: "{app}\{#AppExe}"
+Name: "{autoprograms}\{#AppName}";                Filename: "{app}\{#AppExe}"; Components: app
 Name: "{autodesktop}\{#AppName}";                 Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Registry]
@@ -100,11 +114,11 @@ Root: HKA; Subkey: "Software\Classes\.mp3\OpenWithList\{#AppExe}";  ValueType: n
 Root: HKA; Subkey: "Software\Classes\.ogg\OpenWithList\{#AppExe}";  ValueType: none; Flags: uninsdeletekey; Tasks: openwithaudio
 
 ; App Paths: lets Win+R / "start RE-100R" find the program
-Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExe}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe}"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExe}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExe}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe}"; Flags: uninsdeletekey; Components: app
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExe}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Components: app
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent; Components: app
 
 [InstallDelete]
 ; files of the earlier "RE-100R Warp" builds, in case someone unpacked a zip into the install folder

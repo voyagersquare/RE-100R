@@ -533,6 +533,113 @@ struct FakeDevice final : juce::AudioIODevice
     int getInputLatencyInSamples() override { return 0; }
 };
 
+//============================================================================== DAW sync (VST3 plugin)
+// The source is a click on every beat at 100 BPM, bar 1 at 0.25 s. The "host" plays at another tempo with
+// the audio placed at bar 2; every click must come out on the host's beat - also after a relocate and a
+// tempo change.
+static int hostSyncTest()
+{
+    juce::ScopedJuceInitialiser_GUI init;
+    const double sr = 48000.0, srcBpm = 100.0, offset = 0.25;
+    const int block = 480;
+    int failures = 0;
+
+    juce::AudioBuffer<float> src (2, (int) (sr * 10.0));
+    src.clear();
+    std::vector<double> beats;
+    for (double t = offset; t < 9.5; t += 60.0 / srcBpm)
+    {
+        beats.push_back (t);
+        const int s0 = (int) std::llround (t * sr);
+        for (int i = 0; i < (int) (0.004 * sr); ++i)
+            for (int c = 0; c < 2; ++c)
+                src.setSample (c, s0 + i, 0.8f * (float) std::sin (i * 2.0 * juce::MathConstants<double>::pi * 2000.0 / sr)
+                                              * (float) std::exp (-i / (0.0015 * sr)));
+    }
+
+    // onsets in a rendered stream (threshold crossings after silence)
+    auto onsets = [&] (const std::vector<float>& x)
+    {
+        std::vector<double> r;
+        int quiet = 0;
+        for (size_t i = 0; i < x.size(); ++i)
+        {
+            if (std::abs (x[i]) > 0.15f)
+            {
+                if (quiet > (int) (0.1 * sr)) r.push_back ((double) i / sr);
+                quiet = 0;
+            }
+            else ++quiet;
+        }
+        return r;
+    };
+
+    for (int et = 0; et < (int) EngineType::numEngines; ++et)
+    {
+        AudioEngine eng (false);
+        eng.prepare (sr, block);
+        eng.setEngineType ((EngineType) et);
+        auto copy = src;
+        eng.setSource (std::move (copy), sr);
+        eng.setGrid (srcBpm, offset);
+        WarpMap wm;
+        wm.setSourceLength (10.0);
+        eng.setWarpMap (wm);
+
+        // host timeline: 0..6 s at 125 BPM, then a relocate back to beat 6, then 4 s at 90 BPM
+        struct Seg { double startPpq, bpm, seconds; };
+        const Seg segs[] = { { 0.0, 125.0, 6.0 }, { 6.0, 90.0, 4.0 } };
+        const double startPpq = 4.0;   // the audio's bar 1 sits at host bar 2
+
+        double worst = 0.0;
+        int matched = 0, expected = 0;
+        bool silentBefore = true;
+        for (const auto& seg : segs)
+        {
+            std::vector<float> out;
+            juce::AudioBuffer<float> buf (2, block);
+            double ppq = seg.startPpq;
+            const int blocks = (int) (seg.seconds * sr / block);
+            for (int b = 0; b < blocks; ++b)
+            {
+                AudioEngine::HostSync hs { ppq, seg.bpm, startPpq };
+                eng.process (buf.getArrayOfWritePointers(), 2, block, &hs);
+                for (int i = 0; i < block; ++i) out.push_back (buf.getSample (0, i));
+                ppq += block / sr * seg.bpm / 60.0;
+            }
+            if (&seg == &segs[0])
+            {
+                // nothing may sound before the audio's pickup (offset before bar 1) reaches the host timeline
+                const double firstSound = (startPpq - offset * srcBpm / 60.0) * 60.0 / seg.bpm;
+                for (size_t i = 0; i + (size_t) (0.01 * sr) < (size_t) (firstSound * sr); ++i)
+                    if (std::abs (out[i]) > 0.01f) silentBefore = false;
+            }
+
+            // where every source beat should be on this segment's output
+            const auto got = onsets (out);
+            for (size_t k = 0; k < beats.size(); ++k)
+            {
+                const double hostBeat = startPpq + (double) k;                 // source beat k -> host beat
+                const double t = (hostBeat - seg.startPpq) * 60.0 / seg.bpm;  // seconds into this segment
+                if (t < 0.15 || t > seg.seconds - 0.15) continue;
+                ++expected;
+                double best = 1.0;
+                for (double g : got) best = std::min (best, std::abs (g - t));
+                if (best < 0.010) ++matched;
+                worst = std::max (worst, best);
+            }
+        }
+
+        const bool ok = matched == expected && expected > 8 && silentBefore;
+        std::cout << (ok ? "  ok    " : "  FAIL  ") << engineName ((EngineType) et) << ": " << matched << "/" << expected
+                  << " clicks on the host beat, worst " << juce::String (worst * 1000.0, 1) << " ms"
+                  << (silentBefore ? "" : ", sound before the start!") << "\n";
+        failures += ok ? 0 : 1;
+    }
+    std::cout << (failures == 0 ? "host sync: ok\n" : "host sync: FAILED\n");
+    return failures == 0 ? 0 : 1;
+}
+
 static int engineTest()
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -701,6 +808,8 @@ int main (int argc, char** argv)
 
     if (args[0] == "enginetest")
         return engineTest();
+    if (args[0] == "hostsynctest")
+        return hostSyncTest();
     if (args[0] == "warpcheck" && args.size() >= 2)
     {
         juce::AudioFormatManager fm;

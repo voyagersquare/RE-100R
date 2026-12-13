@@ -48,7 +48,8 @@ private:
 class AudioEngine : public juce::AudioIODeviceCallback
 {
 public:
-    AudioEngine();
+    /** openDevice = false: no audio device is used (the VST3 plugin drives process() itself). */
+    explicit AudioEngine (bool openDevice = true);
     ~AudioEngine() override;
 
     juce::AudioDeviceManager& getDeviceManager() noexcept { return deviceManager; }
@@ -84,7 +85,7 @@ public:
     void play();
     void pause();
     void stop();
-    bool isPlaying() const noexcept                         { return playing.load(); }
+    bool isPlaying() const noexcept                         { return playing.load() || hostPlaying.load(); }
     void seekToSource (double srcSeconds);
     double getSourcePosition() const noexcept               { return sourcePosition.load(); }
 
@@ -95,6 +96,31 @@ public:
     SampleFifo& getInputFifo() noexcept                     { return inFifo; }
     double getDeviceSampleRate() const noexcept             { return deviceRate.load(); }
     float getCpuLoad() const noexcept                       { return (float) deviceManager.getCpuUsage(); }
+
+    //============================================================================== DAW sync (plugin)
+    /** Host transport for one block. The audio's downbeat (grid offset) is placed at startPpq and the
+        tempo follows the host: the stretch ratio is hostBpm / source BPM. */
+    struct HostSync
+    {
+        double ppq = 0.0;          // host position (quarter notes) at the first sample of the block
+        double bpm = 120.0;        // host tempo
+        double startPpq = 0.0;     // where bar 1 of the audio sits on the host timeline
+    };
+    void setHostSyncEnabled (bool e) noexcept               { hostSyncEnabled.store (e); }
+    bool isHostSyncEnabled() const noexcept                 { return hostSyncEnabled.load(); }
+    /** True while the host transport is playing and drives the playback. */
+    bool isHostDriven() const noexcept                      { return hostPlaying.load(); }
+    void setHostTempo (double bpm) noexcept                 { hostBpm.store (bpm); }
+    void setHostStartBar (int bar) noexcept                 { hostStartBar.store (std::max (1, bar)); }
+    int getHostStartBar() const noexcept                    { return hostStartBar.load(); }
+    double getHostTempo() const noexcept                    { return hostBpm.load(); }
+    double getSourceBpm() const noexcept                    { return gridBpm.load(); }
+
+    /** Prepares for a sample rate / maximum block size (device start, or the plugin's prepareToPlay). */
+    void prepare (double sampleRate, int maxBlockSize);
+    /** Renders one block. host == nullptr: the engine's own transport (play / pause / seek);
+        otherwise the position and tempo come from the host (sample-accurate, follows host jumps and loops). */
+    void process (float* const* outputs, int numOut, int numSamples, const HostSync* host);
 
     // juce::AudioIODeviceCallback (public so the CLI test can drive the engine without hardware)
     void audioDeviceIOCallbackWithContext (const float* const*, int, float* const* outputs, int numOut,
@@ -143,10 +169,15 @@ private:
     std::atomic<bool>   clickOn { false };
     std::atomic<float>  clickGain { 0.25f };
     std::atomic<double> gridBpm { 0.0 }, gridOffset { 0.0 };
+    std::atomic<bool>   hostSyncEnabled { true }, hostPlaying { false };
+    std::atomic<double> hostBpm { 0.0 };
+    std::atomic<int>    hostStartBar { 1 };
+    const bool usesDevice;
 
     // ---- audio thread
     int64_t outPos = 0;
     bool wasBypassed = false;
+    bool wasHostDriven = false;
     int clickLeft = 0;
     double clickPhase = 0.0, clickInc = 0.0, clickEnv = 0.0, clickDecay = 0.0;
     juce::AudioBuffer<float> renderBuffer;

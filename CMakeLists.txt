@@ -1,10 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(RE100R VERSION 0.3.0 LANGUAGES C CXX)
+project(RE100R VERSION 0.4.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)   # the VST3 plugin is a shared library
 
 # Static MSVC runtime -> the .exe runs on a clean Windows 11 without the VC++ redistributable
 if(MSVC)
@@ -17,6 +18,7 @@ endif()
 
 option(RE100R_BUILD_CLI "Build the command line test renderer" ON)
 option(RE100R_BUILD_APP "Build the GUI application" ON)
+option(RE100R_BUILD_PLUGIN "Build the VST3 plugin" ON)
 
 include(FetchContent)
 set(FETCHCONTENT_QUIET OFF)
@@ -81,18 +83,8 @@ function(re100r_common_setup target)
     endif()
 endfunction()
 
-# ---------------------------------------------------------------- GUI application
-if(RE100R_BUILD_APP)
-juce_add_gui_app(RE100R
-    PRODUCT_NAME "RE-100R"
-    COMPANY_NAME "VoyagerSquare"
-    BUNDLE_ID    com.voyagersquare.re100r
-    VERSION      ${PROJECT_VERSION}
-    ICON_BIG     ${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon.png)
-
-target_sources(RE100R PRIVATE
-    ${RE100R_DSP_SOURCES}
-    Source/Main.cpp
+# ---------------------------------------------------------------- GUI (shared by the application and the VST3 plugin)
+set(RE100R_UI_SOURCES
     Source/MainComponent.cpp
     Source/Project.cpp
     Source/audio/AudioEngine.cpp
@@ -103,9 +95,22 @@ target_sources(RE100R PRIVATE
     Source/ui/Controls.cpp
     Source/ui/BatchWindow.cpp)
 
-juce_add_binary_data(RE100R_BinaryData SOURCES
-    Resources/fonts/Inter-Medium.otf
-    Resources/fonts/Inter-Bold.otf)
+if(RE100R_BUILD_APP OR RE100R_BUILD_PLUGIN)
+    juce_add_binary_data(RE100R_BinaryData SOURCES
+        Resources/fonts/Inter-Medium.otf
+        Resources/fonts/Inter-Bold.otf)
+endif()
+
+# ---------------------------------------------------------------- GUI application
+if(RE100R_BUILD_APP)
+juce_add_gui_app(RE100R
+    PRODUCT_NAME "RE-100R"
+    COMPANY_NAME "VoyagerSquare"
+    BUNDLE_ID    com.voyagersquare.re100r
+    VERSION      ${PROJECT_VERSION}
+    ICON_BIG     ${CMAKE_CURRENT_SOURCE_DIR}/Resources/icon.png)
+
+target_sources(RE100R PRIVATE ${RE100R_DSP_SOURCES} ${RE100R_UI_SOURCES} Source/Main.cpp)
 
 re100r_common_setup(RE100R)
 target_link_libraries(RE100R PRIVATE
@@ -117,6 +122,48 @@ target_compile_definitions(RE100R PRIVATE
     JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:RE100R,JUCE_PRODUCT_NAME>"
     JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:RE100R,JUCE_VERSION>"
     JUCE_DISPLAY_SPLASH_SCREEN=0)
+endif()
+
+# ---------------------------------------------------------------- VST3 plugin
+if(RE100R_BUILD_PLUGIN)
+juce_add_plugin(RE100R_Plugin
+    PRODUCT_NAME            "RE-100R"
+    COMPANY_NAME            "VoyagerSquare"
+    BUNDLE_ID               com.voyagersquare.re100r.plugin
+    VERSION                 ${PROJECT_VERSION}
+    PLUGIN_MANUFACTURER_CODE Vysq
+    PLUGIN_CODE             R1r0
+    FORMATS                 VST3
+    IS_SYNTH                TRUE
+    NEEDS_MIDI_INPUT        TRUE
+    NEEDS_MIDI_OUTPUT       FALSE
+    IS_MIDI_EFFECT          FALSE
+    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+    VST3_CATEGORIES         Instrument Sampler
+    COPY_PLUGIN_AFTER_BUILD FALSE)
+
+target_sources(RE100R_Plugin PRIVATE ${RE100R_DSP_SOURCES} ${RE100R_UI_SOURCES} Source/plugin/PluginProcessor.cpp)
+
+re100r_common_setup(RE100R_Plugin)
+target_link_libraries(RE100R_Plugin PRIVATE
+    RE100R_BinaryData
+    juce::juce_audio_utils juce::juce_gui_extra juce::juce_dsp juce::juce_audio_formats juce::juce_audio_devices
+    juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)
+
+target_compile_definitions(RE100R_Plugin PUBLIC
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_VST3_EMULATE_MIDI_CC_WITH_PARAMETERS=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0)
+
+# a minimal VST3 host that tests the plugin like a DAW (sync, loops, state, automation, editor)
+juce_add_console_app(re100r_plugintest PRODUCT_NAME "re100r-plugintest")
+target_sources(re100r_plugintest PRIVATE tools/plugintest.cpp Source/Project.cpp)
+target_include_directories(re100r_plugintest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+target_compile_definitions(re100r_plugintest PRIVATE
+    JUCE_PLUGINHOST_VST3=1 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_DISPLAY_SPLASH_SCREEN=0)
+target_link_libraries(re100r_plugintest PRIVATE
+    juce::juce_audio_processors juce::juce_audio_formats juce::juce_gui_extra juce::juce_recommended_config_flags)
+add_dependencies(re100r_plugintest RE100R_Plugin_VST3)
 endif()
 
 # ---------------------------------------------------------------- CLI test renderer

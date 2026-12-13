@@ -10,6 +10,9 @@ RE-100R is built with the following libraries. They are downloaded at build time
 | [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) | 1.3.x (pinned commit) | MIT | "Fast" engine |
 | [Signalsmith Linear](https://github.com/Signalsmith-Audio/linear) | 0.6.6 | MIT | FFT for Signalsmith Stretch |
 | [Inter](https://github.com/rsms/inter) font | 4.0 | SIL Open Font License 1.1 | UI typeface (`Resources/fonts`) |
+| [VST 3 SDK](https://github.com/steinbergmedia/vst3sdk) (bundled with JUCE) | as in JUCE 8.0.18 | MIT | VST3 plugin |
+
+VST is a registered trademark of Steinberg Media Technologies GmbH.
 
 ## What this means for distribution
 

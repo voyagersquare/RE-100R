@@ -30,6 +30,32 @@ rasteže click-track s jakim warpom i mjeri odstupanje klikova od markera – pr
 za sve engineove. Export koristi potpuno isti put kao reprodukcija, pa datoteka zvuči identično
 onome što ste čuli.
 
+## Novo u verziji 0.4: VST3 plugin
+
+RE-100R sada postoji i kao **VST3 plugin** (instrument) – potpuno isto sučelje i sve funkcije kao
+aplikacija (warp markeri, Auto-Warp, BPM i tonalitet, pitch / formant, loop, trim, fade, reverse,
+metronom, export, batch), a reprodukcija je **sinkronizirana s DAW-om**:
+
+* **DAW SYNC** (uključen po defaultu): tempo = tempo DAW-a (uključujući promjene i automatizaciju
+  tempa), a pozicija prati transport DAW-a – play, stop, skok na drugo mjesto i DAW loop, točno na
+  uzorak. Takt 1 audio zapisa (prva doba, vidi **Grid**) stoji na taktu DAW-a zadanom s **Start: bar N**.
+* Dok DAW stoji, Play u pluginu pušta zvuk sam za sebe (preslušavanje).
+* **Pitch, Formant i Out Gain** se mogu automatizirati u DAW-u.
+* Cijela sesija (putanja do audio datoteke, markeri, sve postavke) sprema se u projekt DAW-a. Audio
+  datoteka ostaje gdje jest – ako je premjestite, plugin pita gdje je.
+* Gumb **Plugin** u zaglavlju: DAW sync, početni takt i kratko objašnjenje.
+
+Kako ga koristiti:
+
+1. Installer (`RE-100R-Setup-0.4.0-x64.exe`) – ostavite uključeno **VST3 plugin**. Plugin se instalira u
+   standardnu VST3 mapu (`C:\Program Files\Common Files\VST3`, ili za instalaciju "samo za mene"
+   `%LOCALAPPDATA%\Programs\Common\VST3`) koju pretražuju svi DAW-ovi.
+2. U DAW-u ponovno skenirajte pluginove ako se RE-100R ne pojavi sam.
+3. Dodajte **RE-100R** kao instrument: Ableton Live – na MIDI traku; FL Studio – Channel rack → Add;
+   Cubase / Studio One / Reaper / Bitwig – instrument traka.
+4. U pluginu **File → Open** (ili povucite audio datoteku u prozor), provjerite BPM, po potrebi Auto-Warp.
+5. Pokrenite DAW – audio svira u tempu DAW-a, od takta zadanog s **Start**.
+
 ## Novo u verziji 0.3
 
 * Program se sada zove samo **RE-100R** (`RE-100R.exe`).
@@ -113,19 +139,20 @@ onome što ste čuli.
 
 Na stranici [Releases](https://github.com/voyagersquare/RE-100R/releases/latest) su dvije datoteke:
 
-* **`RE-100R-Setup-<verzija>-x64.exe`** – installer (preporučeno). Instalira program u
+* **`RE-100R-Setup-<verzija>-x64.exe`** – installer (preporučeno). Komponente: **aplikacija** i
+  **VST3 plugin** (obje po defaultu, može se odabrati samo jedna). Instalira program u
   `Program Files` (ili samo za trenutnog korisnika, bez administratorskih prava), napravi prečac u
   Start izborniku i po želji na desktopu, poveže `.re100r` projekte s programom (dvoklik otvara
   projekt), doda RE-100R u "Open with" za WAV / AIFF / FLAC / MP3 / OGG i upiše se u
   **Settings → Apps** za deinstalaciju. Nova verzija se instalira preko stare (postavke ostaju).
 * **`RE-100R-windows-x64-portable.zip`** – prijenosna verzija bez instalacije: raspakirati i pokrenuti
-  `RE-100R.exe`.
+  `RE-100R.exe`; mapa `RE-100R.vst3` se može ručno kopirati u VST3 mapu.
 
 Nije potreban Visual C++ redistributable. Installer nije digitalno potpisan, pa Windows SmartScreen pri
 prvom pokretanju može prikazati upozorenje: **More info → Run anyway**.
 
 Svaki push na GitHub automatski pokreće build (GitHub Actions, `windows-latest`) koji napravi i
-testira installer (tiha instalacija, pokretanje, deinstalacija); rezultat je u **Actions → "Build" run →
+testira plugin u testnom hostu i installer (tiha instalacija, test instaliranog plugina, deinstalacija); rezultat je u **Actions → "Build" run →
 Artifacts**. Kad se napravi git tag oblika `v0.3.0` (s malim **v**), isti build objavi GitHub Release
 s installerom i zip datotekom.
 
@@ -141,14 +168,16 @@ cmake -S . -B build -A x64
 cmake --build build --config Release --parallel
 ```
 
-Program: `build\RE100R_artefacts\Release\RE-100R.exe`.
+Program: `build\RE100R_artefacts\Release\RE-100R.exe`, plugin:
+`build\RE100R_Plugin_artefacts\Release\VST3\RE-100R.vst3`.
 Sve zavisnosti (JUCE, Rubber Band, Signalsmith Stretch) CMake skida sam pri prvoj konfiguraciji.
 
 Installer (potreban [Inno Setup 6](https://jrsoftware.org/isinfo.php)): kopirati `RE-100R.exe`,
-`re100r-cli.exe` (preimenovan iz `re100r_cli.exe`), `README.md` i `THIRD_PARTY_NOTICES.md` u mapu `dist`, pa:
+`re100r-cli.exe` (preimenovan iz `re100r_cli.exe`), mapu `RE-100R.vst3`, `README.md` i
+`THIRD_PARTY_NOTICES.md` u mapu `dist`, pa:
 
 ```bash
-iscc /DAppVersion=0.3.0 installer\RE-100R.iss
+iscc /DAppVersion=0.4.0 installer\RE-100R.iss
 ```
 
 Linux (za razvoj) radi isto, uz pakete `libasound2-dev libx11-dev libxrandr-dev libxinerama-dev
@@ -166,10 +195,12 @@ Source/
   dsp/Batch            batch obrada jedne datoteke (analiza -> stretch/shift -> zapis)
   dsp/AudioFileIO      čitanje i atomarno zapisivanje audio datoteka
   Project              .re100r projekt (JSON)
-  audio/AudioEngine    audio uređaj, transport, metri, lock-free predaja stanja audio threadu
+  audio/AudioEngine    transport, DAW sync, metri, lock-free predaja stanja audio threadu
   ui/                  tema, warp editor (markeri, trim, fade), analizator, metri, kontrole, batch prozor
-  MainComponent        glavni prozor
+  MainComponent        glavni prozor (isti u aplikaciji i u pluginu)
+  plugin/              VST3 procesor i editor
 tools/cli.cpp          komandna linija za render i testove (re100r-cli)
+tools/plugintest.cpp   mali VST3 host koji testira plugin kao DAW (re100r-plugintest)
 installer/RE-100R.iss  Windows installer (Inno Setup 6)
 ```
 
@@ -191,8 +222,10 @@ Testovi (pokreću se i na GitHub Actions): `synctest` (točnost warpa svih engin
 (transport, loop, trim, metronom), `keytest` (tonalitet u svih 24 tonaliteta), `quantizetest`
 (Auto-Warp na "ljudski" odsviranim udarcima), `projecttest` (spremanje / otvaranje projekta),
 `bpmtest` (BPM i prva doba za house, hip-hop, DnB, rock, reggaeton, loopove i "žive" snimke),
-`autowarptest` (nakon Auto-Warpa udarci moraju biti na gridu). `warpcheck datoteka.wav [--sub 4]`
-pokaže koliko je udaraca na gridu prije i poslije Auto-Warpa.
+`autowarptest` (nakon Auto-Warpa udarci moraju biti na gridu), `hostsynctest` (DAW sync svih engineova:
+drugi tempo, početni takt, skok, promjena tempa). `warpcheck datoteka.wav [--sub 4]` pokaže koliko je
+udaraca na gridu prije i poslije Auto-Warpa. `re100r-plugintest RE-100R.vst3 [--gui]` učita plugin kao
+DAW i provjeri sinkronizaciju, DAW loop, spremanje stanja, automatizaciju i sučelje.
 
 ```bash
 re100r-cli synctest

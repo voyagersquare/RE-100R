@@ -101,8 +101,10 @@ namespace
 }
 
 //==============================================================================
-MainComponent::MainComponent()
-    : tempoKnob ("TEMPO", 25.0, 400.0, 100.0, 0.1, [] (double v) { return juce::String (v, 1) + " %"; }),
+MainComponent::MainComponent (PluginBridge* pluginBridge)
+    : plugin (pluginBridge),
+      engine (pluginBridge == nullptr),
+      tempoKnob ("TEMPO", 25.0, 400.0, 100.0, 0.1, [] (double v) { return juce::String (v, 1) + " %"; }),
       pitchKnob ("PITCH", -24.0, 24.0, 0.0, 0.01, [] (double v) { return signedValue (v, 2, " st"); }),
       formantKnob ("FORMANT", -12.0, 12.0, 0.0, 0.01, [] (double v) { return signedValue (v, 2, " st"); }),
       gainKnob ("OUT GAIN", -24.0, 12.0, 0.0, 0.1, [] (double v) { return signedValue (v, 1, " dB"); }),
@@ -116,7 +118,8 @@ MainComponent::MainComponent()
     o.osxLibrarySubFolder = "Application Support";
     settings = std::make_unique<juce::PropertiesFile> (o);
 
-    // ---- audio device
+    // ---- audio device (the plugin gets its audio from the DAW)
+    if (plugin == nullptr)
     {
         auto xml = settings->getXmlValue ("audioDevice");
         const auto err = engine.getDeviceManager().initialise (0, 2, xml.get(), true);
@@ -269,6 +272,19 @@ MainComponent::MainComponent()
         if (engine.hasSource() && sourceBpm <= 200.0) { setSourceBpm (sourceBpm * 2.0); setDirty (true); }
     };
 
+    if (plugin != nullptr)
+    {
+        addAndMakeVisible (syncToggle);
+        addAndMakeVisible (startBarButton);
+        syncToggle.setTooltip ("Follow the DAW: tempo = DAW tempo, playback runs with the DAW transport (play, stop, jumps, loops)");
+        syncToggle.onClick = [this] { setHostSync (syncToggle.getToggleState()); setDirty (true); };
+        startBarButton.setTooltip ("DAW bar where bar 1 (the downbeat) of the audio sits");
+        startBarButton.onClick = [this] { askStartBar(); };
+        settingsButton.setButtonText ("Plugin");
+        settingsButton.onClick = [this] { showPluginMenu(); };
+        setHostSync (true);
+    }
+
     // ---- body
     warpView.onMarkersEdited = [this] (bool commit) { markersEdited (commit); };
     warpView.onSeek = [this] (double s) { engine.seekToSource (s); };
@@ -326,8 +342,9 @@ MainComponent::~MainComponent()
 
 void MainComponent::saveSettings()
 {
-    if (auto xml = engine.getDeviceManager().createStateXml())
-        settings->setValue ("audioDevice", xml.get());
+    if (plugin == nullptr)
+        if (auto xml = engine.getDeviceManager().createStateXml())
+            settings->setValue ("audioDevice", xml.get());
     settings->setValue ("autoWarpSubdiv", autoWarpSubdiv);
     settings->setValue ("autoWarpStrength", autoWarpStrength);
     settings->saveIfNeeded();
@@ -370,8 +387,12 @@ void MainComponent::paint (juce::Graphics& g)
         juce::GlyphArrangement ga;
         ga.addLineOfText (Fonts::bold (19.0f), brand, 0.0f, 0.0f);
         const float bw = ga.getBoundingBox (0, -1, true).getWidth();
-        g.setColour (Colours::accent);
-        g.drawText ("WARP", text.withTrimmedLeft (bw + 6.0f), juce::Justification::centredLeft);
+        if (plugin != nullptr)
+        {
+            g.setColour (Colours::accent);
+            g.setFont (Fonts::bold (12.0f));
+            g.drawText ("VST3", text.withTrimmedLeft (bw + 7.0f), juce::Justification::centredLeft);
+        }
     }();
 
     for (int x : separators)
@@ -394,6 +415,9 @@ void MainComponent::paint (juce::Graphics& g)
         if (edit.fadeOut > 0.0) info << "Fade out " << msText (edit.fadeOut) << "     ";
         if (reversed) info << "Reversed     ";
         info << "Grid " << juce::String (sourceBpm, 2) << " BPM, bar 1 at " << formatTime (gridOffset / speed);
+        if (plugin != nullptr && hostSync)
+            info << "     DAW " << (engine.getHostTempo() > 0.0 ? juce::String (engine.getHostTempo(), 2) + " BPM" : juce::String ("-"))
+                 << (engine.isHostDriven() ? ", playing" : "");
         g.setFont (Fonts::regular (12.0f));
         g.setColour (Colours::textDim);
         g.drawText (info, stripInfoArea, juce::Justification::centredRight, true);
@@ -430,8 +454,9 @@ void MainComponent::paint (juce::Graphics& g)
     g.drawText (left, f.reduced (10, 0), juce::Justification::centredLeft);
 
     juce::String right;
-    right << "CPU " << juce::String ((int) std::round (engine.getCpuLoad() * 100.0f)) << " %    "
-          << juce::String (engine.getDeviceSampleRate() / 1000.0, 1) << " kHz output";
+    if (plugin == nullptr)
+        right << "CPU " << juce::String ((int) std::round (engine.getCpuLoad() * 100.0f)) << " %    ";
+    right << juce::String (engine.getDeviceSampleRate() / 1000.0, 1) << (plugin != nullptr ? " kHz (DAW)" : " kHz output");
     g.setColour (Colours::textFaint);
     g.drawText (right, f.reduced (10, 0), juce::Justification::centredRight);
 }
@@ -520,6 +545,12 @@ void MainComponent::resized()
         put (gridButton, 60);
         put (halfBpmButton, 34);
         put (doubleBpmButton, 34);
+        if (plugin != nullptr)
+        {
+            ssep();
+            put (syncToggle, 92);
+            put (startBarButton, 92);
+        }
         stripInfoArea = s.withTrimmedLeft (12);
     }
     autoWarpOptions.setButtonText (subdivName (autoWarpSubdiv) + "  |  " + juce::String ((int) std::round (autoWarpStrength * 100.0)) + " %");
@@ -541,6 +572,9 @@ void MainComponent::resized()
 //==============================================================================
 void MainComponent::timerCallback()
 {
+    if (plugin != nullptr)
+        pluginTimer();
+
     if (auto* peer = getPeer(); peer != nullptr && peer->isFocused() && ! hasKeyboardFocus (true))
         grabKeyboardFocus();
 
@@ -716,22 +750,31 @@ void MainComponent::loadProject (const juce::File& file)
     recent.restoreFromString (settings->getValue ("recent"));
     recent.addFile (file);
     settings->setValue ("recent", recent.toString());
+    openProjectState (st, file);
+}
 
+void MainComponent::openProjectState (const ProjectState& state, const juce::File& file)
+{
+    ProjectState st = state;
     if (st.audioFile.existsAsFile())
     {
         projectFile = file;
         loadAudio (st.audioFile, st);
         return;
     }
+    if (st.audioFile == juce::File())
+        return;
 
     // the audio has been moved: let the user find it
     juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::WarningIcon, "Audio file not found",
-        "The project refers to\n" + st.audioFile.getFullPathName() + "\nwhich does not exist any more.\n\nLocate the audio file?",
+        (file != juce::File() ? "The project refers to\n" : "This RE-100R instance uses\n")
+            + st.audioFile.getFullPathName() + "\nwhich does not exist any more.\n\nLocate the audio file?",
         "Locate...", "Cancel", this,
         juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<MainComponent> (this), st, file] (int r)
         {
             if (safe == nullptr || r != 1) return;
-            auto chooser = std::make_shared<juce::FileChooser> ("Locate " + st.audioFile.getFileName(), file.getParentDirectory(),
+            const auto dir = file != juce::File() ? file.getParentDirectory() : st.audioFile.getParentDirectory();
+            auto chooser = std::make_shared<juce::FileChooser> ("Locate " + st.audioFile.getFileName(), dir,
                                                                 safe->engine.getFormatManager().getWildcardForAllFormats());
             chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                                   [safe, chooser, st, file] (const juce::FileChooser& fc) mutable
@@ -749,6 +792,7 @@ void MainComponent::loadAudio (const juce::File& file, std::optional<ProjectStat
     const int gen = loadGeneration.fetch_add (1) + 1;
     engine.pause();
     loading = true;
+    stateBeingLoaded = state;
     currentFile = file;
     status.clear();
     settings->setValue ("lastDir", file.getParentDirectory().getFullPathName());
@@ -779,6 +823,7 @@ void MainComponent::loadAudio (const juce::File& file, std::optional<ProjectStat
             if (safe == nullptr || safe->loadGeneration.load() != gen) return;
             auto& self = *safe;
             self.loading = false;
+            self.stateBeingLoaded.reset();
             if (! ok)
             {
                 self.status = error;
@@ -788,6 +833,7 @@ void MainComponent::loadAudio (const juce::File& file, std::optional<ProjectStat
                 return;
             }
 
+            self.restoredJson.clear();
             self.engine.setSource (std::move (*buffer), sr);
             self.peaks.build (self.engine.getSource());
             self.analysis = *result;
@@ -862,6 +908,11 @@ void MainComponent::applyProjectState (const ProjectState& st)
     updateMetronome();
     warpView.setSnap (st.snap);
     keyOverride = st.sourceKey.isNotEmpty() ? parseKey (st.sourceKey) : MusicalKey();
+    if (plugin != nullptr)
+    {
+        startBar = st.startBar;
+        setHostSync (st.hostSync);
+    }
     engine.seekToSource (edit.trimStart);
     updateKeyBox();
 }
@@ -888,6 +939,8 @@ ProjectState MainComponent::captureProjectState() const
     st.clickVolumeDb = clickVolume.getValue();
     st.snap = warpView.getSnap();
     st.sourceKey = keyOverride.isValid() ? keyName (keyOverride) : juce::String();
+    st.hostSync = hostSync;
+    st.startBar = startBar;
     return st;
 }
 
@@ -945,7 +998,8 @@ void MainComponent::saveProjectAs (std::function<void (bool)> done)
 
 void MainComponent::confirmDiscard (std::function<void()> then)
 {
-    if (! dirty || ! engine.hasSource())
+    // in the plugin the session lives in the DAW project
+    if (! dirty || ! engine.hasSource() || plugin != nullptr)
     {
         then();
         return;
@@ -1529,6 +1583,157 @@ void MainComponent::showHelp()
         "KEY box\tclick to transpose to another key (e.g. A min -> C min)\n\n"
         "Engines: Pro = Rubber Band R3 (best), Transient = R3 short window,\n"
         "Classic = Rubber Band R2, Fast = Signalsmith Stretch.");
+}
+
+//============================================================================== plugin
+juce::String MainComponent::getStateJson() const
+{
+    if (loading && stateBeingLoaded.has_value())
+        return stateBeingLoaded->toJson ({});
+    if (! engine.hasSource())
+        return restoredJson;     // e.g. the audio file is missing: keep the DAW's session as it was
+    return captureProjectState().toJson ({});
+}
+
+void MainComponent::restoreStateJson (const juce::String& json)
+{
+    if (json.trim().isEmpty())
+        return;
+    ProjectState st;
+    const auto err = st.fromJson (json, {});
+    if (err.isNotEmpty())
+    {
+        status = err;
+        repaint();
+        return;
+    }
+    lastStateJson = json;
+    if (! engine.hasSource()) restoredJson = json;
+    startBar = st.startBar;
+    setHostSync (st.hostSync);
+    projectFile = juce::File();
+    openProjectState (st, {});
+}
+
+void MainComponent::setHostSync (bool on)
+{
+    hostSync = on;
+    engine.setHostSyncEnabled (on);
+    engine.setHostStartBar (startBar);
+    updateSyncControls();
+}
+
+void MainComponent::updateSyncControls()
+{
+    if (plugin == nullptr)
+        return;
+    syncToggle.setToggleState (hostSync, juce::dontSendNotification);
+    startBarButton.setButtonText ("Start: bar " + juce::String (startBar));
+    startBarButton.setEnabled (hostSync);
+    // with DAW sync the tempo comes from the DAW
+    tempoKnob.setEnabled (! hostSync);
+    targetBpmBox.setEnabled (! hostSync);
+    repaint (stripArea);
+}
+
+void MainComponent::askStartBar()
+{
+    auto* w = new juce::AlertWindow ("Start bar", "DAW bar where bar 1 (the downbeat) of the audio starts:", juce::MessageBoxIconType::NoIcon, this);
+    w->addTextEditor ("bar", juce::String (startBar));
+    w->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<MainComponent> (this), w] (int r)
+    {
+        if (safe == nullptr || r != 1) return;
+        const int bar = w->getTextEditorContents ("bar").getIntValue();
+        if (bar >= 1 && bar <= 9999)
+        {
+            safe->startBar = bar;
+            safe->setHostSync (safe->hostSync);
+            safe->setDirty (true);
+        }
+    }), true);
+}
+
+void MainComponent::showPluginMenu()
+{
+    juce::PopupMenu m;
+    m.addSectionHeader ("RE-100R VST3");
+    m.addItem (1, "DAW sync (tempo + transport)", true, hostSync);
+    m.addItem (2, "Start at bar " + juce::String (startBar) + "...", hostSync);
+    m.addSeparator();
+    m.addItem (3, "How DAW sync works...");
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&settingsButton),
+                     [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+                     {
+                         if (safe == nullptr) return;
+                         if (r == 1) { safe->setHostSync (! safe->hostSync); safe->setDirty (true); }
+                         if (r == 2) safe->askStartBar();
+                         if (r == 3)
+                             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "DAW sync",
+                                 "With DAW SYNC on, RE-100R plays with the DAW: press play in the DAW and the audio plays "
+                                 "in time, at the DAW tempo (tempo changes and automation included), from the DAW position. "
+                                 "Jumps and DAW loops are followed sample-accurately.\n\n"
+                                 "Bar 1 of the audio (the downbeat of the beat grid, see Grid) is placed at the DAW bar set "
+                                 "with Start. Warp markers, loop, trim, fades, reverse, pitch and formant work as in the "
+                                 "application.\n\nWhile the DAW is stopped, Play in the plugin previews the audio on its own.\n\n"
+                                 "The session (audio file path, markers, settings) is saved in the DAW project; keep the audio "
+                                 "file where it is, or RE-100R asks you to locate it.\n\n"
+                                 "Pitch, formant and output gain can be automated in the DAW.");
+                     });
+}
+
+void MainComponent::pluginTimer()
+{
+    // tempo follows the DAW
+    if (hostSync && sourceBpm > 0.0 && engine.getHostTempo() > 0.0)
+    {
+        const double target = juce::jlimit (25.0, 400.0, 100.0 * engine.getHostTempo() / sourceBpm);
+        if (std::abs (tempoKnob.getValue() - target) > 1.0e-4)
+        {
+            const juce::ScopedValueSetter<bool> svs (applyingState, true);
+            tempoKnob.setValue (target);
+        }
+    }
+
+    // automatable parameters <-> knobs
+    Knob* knobs[3] = { &pitchKnob, &formantKnob, &gainKnob };
+    juce::RangedAudioParameter* params[3] = { plugin->pitch, plugin->formant, plugin->gain };
+    for (int i = 0; i < 3; ++i)
+    {
+        auto* p = params[i];
+        if (p == nullptr) continue;
+        const double pv = p->convertFrom0to1 (p->getValue());
+        const double kv = knobs[i]->getValue();
+        if (std::abs (pv - lastParam[i]) > 1.0e-6 && lastParam[i] < 1.0e8)
+        {
+            // the DAW moved the parameter (automation, generic editor)
+            lastParam[i] = pv;
+            if (std::abs (pv - kv) > 1.0e-6)
+                knobs[i]->setValue (pv);
+        }
+        else if (std::abs (pv - kv) > 1.0e-6)
+        {
+            // the knob moved (or a session was restored): tell the DAW
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (p->convertTo0to1 ((float) kv));
+            p->endChangeGesture();
+            lastParam[i] = p->convertFrom0to1 (p->getValue());
+        }
+        else
+            lastParam[i] = pv;
+    }
+
+    // session changes -> DAW project state (a few times a second is plenty)
+    if (++timerTicks % 10 == 0 && ! loading)
+    {
+        const auto json = getStateJson();
+        if (json != lastStateJson)
+        {
+            lastStateJson = json;
+            if (onStateChanged) onStateChanged (json);
+        }
+    }
 }
 
 } // namespace re100r

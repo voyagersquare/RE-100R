@@ -45,6 +45,11 @@ juce::String ProjectState::toJson (const juce::File& projectFile) const
     click->setProperty ("volumeDb", clickVolumeDb);
     root->setProperty ("metronome", juce::var (click));
 
+    auto* plug = new juce::DynamicObject();
+    plug->setProperty ("hostSync", hostSync);
+    plug->setProperty ("startBar", startBar);
+    root->setProperty ("plugin", juce::var (plug));
+
     return juce::JSON::toString (juce::var (root));
 }
 
@@ -95,6 +100,10 @@ juce::String ProjectState::fromJson (const juce::String& json, const juce::File&
     const auto click = v.getProperty ("metronome", juce::var());
     clickOn = (bool) click.getProperty ("on", false);
     clickVolumeDb = juce::jlimit (-48.0, 0.0, num (click, "volumeDb", -12.0));
+
+    const auto plug = v.getProperty ("plugin", juce::var());
+    hostSync = (bool) plug.getProperty ("hostSync", true);
+    startBar = juce::jlimit (1, 9999, (int) plug.getProperty ("startBar", 1));
     return {};
 }
 

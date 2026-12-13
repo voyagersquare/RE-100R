@@ -16,13 +16,32 @@
 namespace re100r
 {
 
+/** Links to the VST3 plugin (null in the standalone application). */
+struct PluginBridge
+{
+    juce::RangedAudioParameter* pitch = nullptr;
+    juce::RangedAudioParameter* formant = nullptr;
+    juce::RangedAudioParameter* gain = nullptr;
+};
+
 class MainComponent final : public juce::Component,
                             public juce::FileDragAndDropTarget,
                             private juce::Timer
 {
 public:
-    MainComponent();
+    /** plugin == nullptr: standalone application with its own audio device. */
+    explicit MainComponent (PluginBridge* plugin = nullptr);
     ~MainComponent() override;
+
+    bool isPlugin() const noexcept                 { return plugin != nullptr; }
+    AudioEngine& getEngine() noexcept              { return engine; }
+
+    /** Whole session as JSON (plugin state in the DAW project); empty when nothing is loaded. Message thread. */
+    juce::String getStateJson() const;
+    /** Restores a session saved with getStateJson() (loads the audio in the background). Message thread. */
+    void restoreStateJson (const juce::String&);
+    /** Plugin: called (message thread) whenever the session changed, with the new JSON. */
+    std::function<void (const juce::String&)> onStateChanged;
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -47,6 +66,7 @@ private:
     void openFileDialog();
     void loadAudio (const juce::File&, std::optional<ProjectState> state);
     void loadProject (const juce::File&);
+    void openProjectState (const ProjectState&, const juce::File& projectFileOrNone);
     void applyProjectState (const ProjectState&);
     ProjectState captureProjectState() const;
     void saveProject (std::function<void (bool)> done = {});
@@ -90,7 +110,15 @@ private:
     void updateMetronome();
     void saveSettings();
 
+    // plugin
+    void showPluginMenu();
+    void askStartBar();
+    void setHostSync (bool);
+    void updateSyncControls();
+    void pluginTimer();
+
     //============================================================================== model
+    PluginBridge* const plugin;
     std::unique_ptr<juce::PropertiesFile> settings;
     AudioEngine engine;
     WarpMap warpMap;
@@ -117,6 +145,12 @@ private:
     bool loading = false;
     bool applyingState = false;
     std::unique_ptr<BatchWindow> batchWindow;
+    bool hostSync = true;
+    int startBar = 1;
+    std::optional<ProjectState> stateBeingLoaded;
+    juce::String lastStateJson, restoredJson;
+    double lastParam[3] { 1.0e9, 1.0e9, 1.0e9 };
+    int timerTicks = 0;
 
     //============================================================================== header
     juce::Rectangle<int> logoArea;
@@ -146,6 +180,8 @@ private:
     PillToggle reverseToggle { "REVERSE" };
     juce::TextButton trimButton { "Trim" }, fadeButton { "Fades" }, gridButton { "Grid" };
     juce::TextButton halfBpmButton { ":2" }, doubleBpmButton { "x2" };
+    PillToggle syncToggle { "DAW SYNC" };
+    juce::TextButton startBarButton;
     juce::Rectangle<int> stripInfoArea;
 
     //============================================================================== body
