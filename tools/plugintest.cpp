@@ -318,7 +318,23 @@ int main (int argc, char** argv)
             check (r != nullptr && r->numChannels == 2 && r->bitsPerSample == 24 && std::abs (got - expected) < 0.02 * expected,
                    "rendered WAV: " + juce::String (got, 3) + " s at " + juce::String (bpm) + " BPM (expected " + juce::String (expected, 3) + " s)");
             r = nullptr;
-            files[0].deleteFile();
+
+            // a change after the render: a new WAV is rendered, the earlier one stays (the DAW may use it)
+            const auto first = files[0];
+            plugin->getParameters()[0]->setValueNotifyingHost (0.5f);   // pitch back to 0 st
+            {
+                std::vector<float> out; std::vector<double> q;
+                render (0.1, out, q);
+            }
+            juce::Array<juce::File> after;
+            for (int i = 0; i < 300 && after.size() < 2; ++i)
+            {
+                pump (100);
+                after = findRendered();
+            }
+            check (after.size() == 2 && first.existsAsFile(),
+                   "re-rendered after a change (" + juce::String (after.size()) + " WAVs, the first one kept)");
+            for (auto& f : after) f.deleteFile();
         }
     }
 

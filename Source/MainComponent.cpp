@@ -188,8 +188,10 @@ MainComponent::MainComponent (PluginBridge* pluginBridge)
         fileButton.setVisible (false);
         exportButton.setVisible (false);
         addAndMakeVisible (dragWav);
+        addAndMakeVisible (reRenderButton);
+        reRenderButton.onClick = [this] { renderWav (WavRender::newTake); };
         autoRenderWav = settings->getBoolValue ("autoRenderWav", true);
-        dragWav.onRenderRequest = [this] { renderWav (true); };
+        dragWav.onRenderRequest = [this] { renderWav (WavRender::now); };
         dragWav.onMenu = [this] { showDragWavMenu(); };
         dragWav.onDrag = [this] (bool started) { if (! started) updateDragWav(); };
         warpView.setEmptyHint ("Drag an audio file here (e.g. from the DAW browser)", "WAV  AIFF  FLAC  MP3  OGG");
@@ -550,6 +552,8 @@ void MainComponent::resized()
     if (plugin != nullptr)
     {
         dragWav.setBounds (centreY (take (124), btnH));
+        gap (4);
+        reRenderButton.setBounds (centreY (take (30), btnH));
     }
     else
     {
@@ -689,7 +693,7 @@ bool MainComponent::keyPressed (const juce::KeyPress& k)
         if (code == 'O') { openFileDialog(); return true; }
         if (code == 'S' && mods.isShiftDown()) { saveProjectAs(); return true; }
         if (code == 'S') { saveProject(); return true; }
-        if (code == 'E') { if (plugin != nullptr) renderWav (true); else exportDialog(); return true; }
+        if (code == 'E') { if (plugin != nullptr) renderWav (WavRender::newTake); else exportDialog(); return true; }
         if (code == 'B') { showBatch(); return true; }
         return false;
     }
@@ -1883,24 +1887,37 @@ void MainComponent::cancelWavRender()
     wavJob = nullptr;   // stops the thread
 }
 
-void MainComponent::renderWav (bool force)
+void MainComponent::renderWav (WavRender mode)
 {
-    if (! engine.hasSource() || loading)
+    if (! engine.hasSource() || loading || dragWav.isDragging())
         return;
 
     const auto key = wavRenderKey();
     if (wavJob != nullptr)
     {
         if (wavJob->key == key)
-            return;
+            return;   // already rendering exactly this
         cancelWavRender();
     }
 
-    const auto file = wavFileForKey (key);
-    if (! force && file.existsAsFile())
-        return;
-    if (force && key == renderedKey && renderedFile.existsAsFile())
-        return;
+    auto file = wavFileForKey (key);
+    if (file.existsAsFile())
+    {
+        if (mode == WavRender::newTake)
+        {
+            // render again on request: a new file, the DAW may still use the previous one
+            const auto base = file.getFileNameWithoutExtension();
+            for (int n = 2; file.existsAsFile(); ++n)
+                file = file.getSiblingFile (base + "_" + juce::String (n) + ".wav");
+        }
+        else
+        {
+            renderedKey = key;
+            renderedFile = file;
+            updateDragWav();
+            return;
+        }
+    }
 
     failedKey.clear();
     wavJob = std::make_unique<WavRenderJob> (engine.getSource(), engine.getSourceSampleRate(), currentRenderSettings(), file, key);
@@ -1912,6 +1929,12 @@ void MainComponent::updateDragWav()
 {
     if (plugin == nullptr || dragWav.isDragging())
         return;
+
+    dragWav.setHasPrevious (renderedFile != juce::File());
+    reRenderButton.setEnabled (engine.hasSource() && ! loading);
+    // the re-render button is lit while there are changes that are not rendered yet
+    bool changesPending = false;
+    const juce::ErasedScopeGuard lit { [&] { reRenderButton.setToggleState (changesPending, juce::dontSendNotification); } };
 
     if (! engine.hasSource() || loading)
     {
@@ -1931,6 +1954,8 @@ void MainComponent::updateDragWav()
             {
                 renderedKey = wavJob->key;
                 renderedFile = wavJob->file;
+                status = "Rendered " + renderedFile.getFileName() + " - drag \"Drag WAV\" into the DAW";
+                repaint();
             }
             else
             {
@@ -1987,10 +2012,11 @@ void MainComponent::updateDragWav()
     }
 
     dragWav.setState (DragWavButton::State::stale);
+    changesPending = true;
 
     // render on its own once the edits have settled for a moment
     if (autoRenderWav && now - pendingSince > 1.2)
-        renderWav (false);
+        renderWav (WavRender::automatic);
 }
 
 void MainComponent::showDragWavMenu()
@@ -1998,7 +2024,7 @@ void MainComponent::showDragWavMenu()
     const bool ready = dragWav.getState() == DragWavButton::State::ready;
     juce::PopupMenu m;
     m.addSectionHeader ("Drag WAV - drag the processed audio into the DAW");
-    m.addItem (1, "Render now (Ctrl+E)", engine.hasSource() && ! loading && ! ready);
+    m.addItem (1, ready ? "Render again as a new WAV (Ctrl+E)" : "Render now (Ctrl+E)", engine.hasSource() && ! loading);
     m.addItem (2, "Render automatically after changes", true, autoRenderWav);
     m.addItem (3, "Normalise to -0.3 dBFS", true, normaliseExport);
     m.addSeparator();
@@ -2007,10 +2033,10 @@ void MainComponent::showDragWavMenu()
     m.addSeparator();
     m.addItem (6, "How Drag WAV works...");
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&dragWav),
-                     [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+                     [safe = juce::Component::SafePointer<MainComponent> (this), ready] (int r)
                      {
                          if (safe == nullptr) return;
-                         if (r == 1) safe->renderWav (true);
+                         if (r == 1) safe->renderWav (ready ? WavRender::newTake : WavRender::now);
                          if (r == 2)
                          {
                              safe->autoRenderWav = ! safe->autoRenderWav;
@@ -2032,7 +2058,10 @@ void MainComponent::showDragWavMenu()
                                  "When the button turns blue and says \"Drag WAV\", drag it into the DAW: drop it on an empty "
                                  "area of the arrangement to get a new audio track, or on an existing audio track.\n\n"
                                  "The file is rendered automatically a moment after you stop editing (or click the button / "
-                                 "press Ctrl+E). Files are kept in Documents\\RE-100R\\Rendered, because the DAW keeps "
+                                 "press Ctrl+E). After every change it is rendered again (the button says \"Re-render\" and the "
+                                 "round-arrow button next to it lights up until the new WAV is ready); the round-arrow button "
+                                 "or Ctrl+E renders a new WAV at any time. Earlier WAVs are kept, so clips already in the DAW "
+                                 "do not change. Files are kept in Documents\\RE-100R\\Rendered, because the DAW keeps "
                                  "using them; use \"Collect all and save\" in the DAW to copy them into the project, and "
                                  "clean the folder from time to time.");
                      });

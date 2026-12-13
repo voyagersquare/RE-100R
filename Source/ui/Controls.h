@@ -86,7 +86,7 @@ public:
 class IconButton final : public juce::Button
 {
 public:
-    enum class Icon { undo, redo, play, pause, stop, loop, toStart, gear, zoomFit, follow };
+    enum class Icon { undo, redo, play, pause, stop, loop, toStart, gear, zoomFit, follow, refresh };
 
     IconButton (Icon i, const juce::String& tooltip, bool toggles = false);
     void setIcon (Icon i)                  { icon = i; repaint(); }
@@ -109,6 +109,8 @@ public:
     void setFile (const juce::File& f)             { file = f; }
     const juce::File& getFile() const noexcept     { return file; }
     bool isDragging() const noexcept               { return dragging; }
+    /** A WAV was rendered before in this session: the stale state then reads "Re-render". */
+    void setHasPrevious (bool p)                   { if (p != hasPrevious) { hasPrevious = p; repaint(); } }
 
     std::function<void()> onRenderRequest;   // click while not up to date
     std::function<void()> onMenu;            // right-click
@@ -126,7 +128,7 @@ private:
     State state = State::noAudio;
     double progress = 0.0;
     juce::File file;
-    bool dragging = false, pressed = false;
+    bool dragging = false, pressed = false, hasPrevious = false;
 };
 
 /** Caption-less header group separator. */

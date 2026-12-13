@@ -241,6 +241,19 @@ void IconButton::paintButton (juce::Graphics& g, bool over, bool down)
             g.fillPath (p);
             break;
         }
+        case Icon::refresh:
+        {
+            // open circle with an arrow head at its end (render again)
+            const float r = s * 0.95f;
+            const float a0 = 0.35f, a1 = juce::MathConstants<float>::twoPi - 0.25f;
+            p.addCentredArc (c.x, c.y, r, r, 0.0f, a0, a1, true);
+            g.strokePath (p, stroke);
+            const auto end = c + juce::Point<float> (std::sin (a1), -std::cos (a1)) * r;
+            juce::Path head;
+            head.addTriangle (end.x - s * 0.45f, end.y - s * 0.5f, end.x - s * 0.45f, end.y + s * 0.5f, end.x + s * 0.35f, end.y);
+            g.fillPath (head);
+            break;
+        }
     }
 }
 
@@ -270,7 +283,7 @@ void DragWavButton::updateTooltip()
     switch (state)
     {
         case State::noAudio:   setTooltip ("Load audio first. Then drag the processed WAV from here into the DAW (right-click for options)"); break;
-        case State::stale:     setTooltip ("Click to render the stretched / warped audio, then drag it into the DAW (Ctrl+E)"); break;
+        case State::stale:     setTooltip ("Changed since the last render - click to render the stretched / warped audio again, then drag it into the DAW (Ctrl+E)"); break;
         case State::rendering: setTooltip ("Rendering the processed audio..."); break;
         case State::ready:     setTooltip ("Drag this WAV into the DAW (e.g. onto an empty audio track)\n" + file.getFileName()); break;
         case State::failed:    setTooltip ("Rendering failed - click to try again"); break;
@@ -315,7 +328,7 @@ void DragWavButton::paint (juce::Graphics& g)
     {
         case State::noAudio:
         case State::ready:     text = "Drag WAV"; break;
-        case State::stale:     text = "Render WAV"; break;
+        case State::stale:     text = hasPrevious ? "Re-render" : "Render WAV"; break;
         case State::rendering: text = "Render " + juce::String (juce::roundToInt (progress * 100.0)) + "%"; break;
         case State::failed:    text = "Retry WAV"; break;
     }

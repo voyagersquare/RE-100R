@@ -39,7 +39,12 @@ U VST3 pluginu umjesto **Export** i **File** sada je gumb **Drag WAV**:
   Dok renderira, gumb pokazuje postotak; kad postane plav i piše **Drag WAV**, spreman je.
 * **Povucite gumb u DAW** – na prazno mjesto u aranžmanu (nova audio traka) ili na postojeću audio
   traku.
-* Klik na gumb ili Ctrl+E renderira odmah; desni klik: automatsko renderiranje uklj./isklj.,
+* **Ponovni render (0.4.3):** nakon svake promjene od zadnjeg rendera gumb piše **Re-render**, a
+  okrugla strelica pored njega svijetli dok novi WAV nije gotov; uz uključen automatski render plugin
+  sam renderira novu verziju sekundu nakon zadnje promjene. Okrugla strelica (ili Ctrl+E) u svakom
+  trenutku renderira novi WAV sa svim izmjenama. Prijašnji WAV-ovi ostaju (`..._2.wav`, `..._3.wav`),
+  pa se klipovi koji su već u DAW-u ne mijenjaju.
+* Desni klik na Drag WAV: render odmah / ponovno, automatsko renderiranje uklj./isklj.,
   normalizacija na -0.3 dBFS, prikaz datoteke i mape.
 * Datoteke se čuvaju u `Dokumenti\RE-100R\Rendered` (DAW ih koristi i nakon povlačenja); "Collect all
   and save" u DAW-u ih kopira u projekt. Mapu povremeno očistite.
@@ -70,7 +75,7 @@ metronom, Drag WAV), a reprodukcija je **sinkronizirana s DAW-om**:
 
 Kako ga koristiti:
 
-1. Installer (`RE-100R-Setup-0.4.2-x64.exe`) – ostavite uključeno **VST3 plugin**. Plugin se instalira u
+1. Installer (`RE-100R-Setup-0.4.3-x64.exe`) – ostavite uključeno **VST3 plugin**. Plugin se instalira u
    standardnu VST3 mapu (`C:\Program Files\Common Files\VST3`, ili za instalaciju "samo za mene"
    `%LOCALAPPDATA%\Programs\Common\VST3`) koju pretražuju svi DAW-ovi.
 2. U DAW-u ponovno skenirajte pluginove ako se RE-100R ne pojavi sam.
@@ -205,7 +210,7 @@ Installer (potreban [Inno Setup 6](https://jrsoftware.org/isinfo.php)): kopirati
 `THIRD_PARTY_NOTICES.md` u mapu `dist`, pa:
 
 ```bash
-iscc /DAppVersion=0.4.2 installer\RE-100R.iss
+iscc /DAppVersion=0.4.3 installer\RE-100R.iss
 ```
 
 Linux (za razvoj) radi isto, uz pakete `libasound2-dev libx11-dev libxrandr-dev libxinerama-dev

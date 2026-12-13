@@ -126,7 +126,8 @@ private:
     RenderSettings currentRenderSettings() const;
     juce::String wavRenderKey() const;
     juce::File wavFileForKey (const juce::String& key) const;
-    void renderWav (bool force);
+    enum class WavRender { automatic, now, newTake };
+    void renderWav (WavRender);
     void cancelWavRender();
     void updateDragWav();
     void showDragWavMenu();
@@ -180,6 +181,7 @@ private:
     IconButton redoButton { IconButton::Icon::redo, "Redo (Ctrl+Y)" };
     juce::TextButton fileButton { "File" }, exportButton { "Export" };
     DragWavButton dragWav;
+    IconButton reRenderButton { IconButton::Icon::refresh, "Render again (Ctrl+E) - a new WAV with all changes since the last render" };
     IconButton playButton { IconButton::Icon::play, "Play / Pause (Space)" };
     IconButton stopButton { IconButton::Icon::stop, "Stop and return (Enter)" };
     IconButton loopButton { IconButton::Icon::loop, "Loop (L) - drag in the ruler to set a region", true };
